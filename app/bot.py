@@ -5,20 +5,23 @@ import logging
 import re
 import shutil
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import discord
 
 from app.config import Config
 from app.cookies import CookiePool
 from app.extractor import ExtractionError, ExtractedPost, analyze_user_message, extract_post
 from app.media_processor import (
+    EncodeCoordinator,
     PreparedAttachment,
     prepare_discord_attachments,
     process_downloaded_media,
-    wait_for_available_ram,
+    reclaim_process_memory,
 )
 from app.storage import DeletedPostNotice, QueuedJob, StorageManager
 
@@ -219,13 +222,19 @@ class XMediaBot(discord.Client):
         *,
         connector: Any | None = None,
         proxy: str | None = None,
+        cdn_session: aiohttp.ClientSession | None = None,
+        cdn_http_proxy: str | None = None,
     ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         intents.reactions = True
         intents.guilds = True
 
-        client_kwargs: dict[str, Any] = {"intents": intents}
+        client_kwargs: dict[str, Any] = {
+            "intents": intents,
+            "max_messages": None,
+            "chunk_guilds_at_startup": False,
+        }
         if connector is not None:
             client_kwargs["connector"] = connector
         elif proxy is not None:
@@ -235,9 +244,13 @@ class XMediaBot(discord.Client):
         self.config = config
         self.storage = storage
         self.cookie_pool = cookie_pool
+        self._cdn_session = cdn_session
+        self._cdn_http_proxy = cdn_http_proxy
 
         self._global_semaphore = asyncio.Semaphore(config.max_concurrent_jobs)
-        self._channel_locks: dict[int, asyncio.Lock] = {}
+        self._encode_semaphore = asyncio.Semaphore(config.max_concurrent_encodes)
+        self._encode_coordinator = EncodeCoordinator(self._encode_semaphore)
+        self._channel_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self._webhook_cache: dict[int, discord.Webhook] = {}
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._enqueued_message_ids: set[int] = set()
@@ -344,13 +357,15 @@ class XMediaBot(discord.Client):
     ) -> list[int]:
         """
         Sends one message (or recursively splits attachments if Discord returns 413 Payload Too Large).
-        Returns list of sent Discord message IDs.
+        Always closes all opened discord.File handles in `finally` before returning or retrying.
         """
         files = [
             discord.File(str(att.send_path), filename=att.send_path.name)
             for att in attachments
             if att.send_path is not None and att.send_path.is_file()
         ]
+        not_found_exc: discord.NotFound | None = None
+        split_on_413 = False
 
         try:
             if webhook is not None:
@@ -378,52 +393,70 @@ class XMediaBot(discord.Client):
             sent = await channel.send(**send_kwargs)
             return [int(sent.id)]
 
-        except discord.NotFound:
-            if webhook is not None and webhook.channel_id:
-                self._webhook_cache.pop(webhook.channel_id, None)
+        except discord.NotFound as exc:
             if webhook is not None:
-                fresh_wh, fresh_thread = await self._get_or_create_webhook(channel)
-                if fresh_wh is not None:
-                    return await self._send_batch_message(
-                        channel,
-                        fresh_wh,
-                        fresh_thread,
-                        content=content,
-                        attachments=attachments,
-                        username=username,
-                        avatar_url=avatar_url,
-                    )
-            raise
+                if webhook.channel_id:
+                    self._webhook_cache.pop(webhook.channel_id, None)
+                not_found_exc = exc
+            else:
+                raise
 
         except discord.HTTPException as exc:
             if exc.status == 413 and len(attachments) > 1:
-                mid = len(attachments) // 2
-                logger.warning(
-                    "HTTP 413 on batch of %d files — splitting into %d + %d.",
-                    len(attachments),
-                    mid,
-                    len(attachments) - mid,
-                )
-                first_ids = await self._send_batch_message(
+                split_on_413 = True
+            else:
+                raise
+
+        finally:
+            for f in files:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+
+        if not_found_exc is not None:
+            fresh_wh, fresh_thread = await self._get_or_create_webhook(channel)
+            if fresh_wh is not None:
+                return await self._send_batch_message(
                     channel,
-                    webhook,
-                    thread,
+                    fresh_wh,
+                    fresh_thread,
                     content=content,
-                    attachments=attachments[:mid],
+                    attachments=attachments,
                     username=username,
                     avatar_url=avatar_url,
                 )
-                second_ids = await self._send_batch_message(
-                    channel,
-                    webhook,
-                    thread,
-                    content=None,
-                    attachments=attachments[mid:],
-                    username=username,
-                    avatar_url=avatar_url,
-                )
-                return first_ids + second_ids
-            raise
+            raise not_found_exc
+
+        if split_on_413:
+            mid = len(attachments) // 2
+            logger.warning(
+                "HTTP 413 on batch of %d files — splitting into %d + %d.",
+                len(attachments),
+                mid,
+                len(attachments) - mid,
+            )
+            first_ids = await self._send_batch_message(
+                channel,
+                webhook,
+                thread,
+                content=content,
+                attachments=attachments[:mid],
+                username=username,
+                avatar_url=avatar_url,
+            )
+            second_ids = await self._send_batch_message(
+                channel,
+                webhook,
+                thread,
+                content=None,
+                attachments=attachments[mid:],
+                username=username,
+                avatar_url=avatar_url,
+            )
+            return first_ids + second_ids
+
+        return []
 
     # ------------------------------------------------------------------
     # Incoming message handling & job execution
@@ -588,12 +621,17 @@ class XMediaBot(discord.Client):
         registered = False
 
         try:
-            await wait_for_available_ram(self.config.min_free_ram_bytes)
-
             folder_path = self.storage.allocate_post_folder()
             temp_job_dir = self.config.temp_dir / folder_path.name
 
-            extracted = await extract_post(url, folder_path, self.config, self.cookie_pool)
+            extracted = await extract_post(
+                url,
+                folder_path,
+                self.config,
+                self.cookie_pool,
+                cdn_session=self._cdn_session,
+                cdn_http_proxy=self._cdn_http_proxy,
+            )
             files_meta = await process_downloaded_media(
                 folder_path=folder_path,
                 raw_files=extracted.files,
@@ -638,6 +676,7 @@ class XMediaBot(discord.Client):
                 max_file_size_bytes=filesize_limit,
                 config=self.config,
                 temp_job_dir=temp_job_dir,
+                encode_coordinator=self._encode_coordinator,
             )
 
             has_skipped_large = any(att.skipped_too_large for att in prepared)
@@ -730,6 +769,7 @@ class XMediaBot(discord.Client):
                 self.storage.release_active_folder(folder_path.name)
             if temp_job_dir is not None and temp_job_dir.exists():
                 shutil.rmtree(temp_job_dir, ignore_errors=True)
+            reclaim_process_memory()
 
     # ------------------------------------------------------------------
     # Self-moderation via ❌ reaction
@@ -754,10 +794,18 @@ class XMediaBot(discord.Client):
             guild = self.get_guild(payload.guild_id)
             if guild is not None:
                 member = payload.member or guild.get_member(payload.user_id)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(payload.user_id)
+                    except discord.DiscordException:
+                        member = None
                 if member is not None:
-                    channel = guild.get_channel_or_thread(payload.channel_id)
-                    if channel is not None and channel.permissions_for(member).manage_messages:
-                        is_moderator = True
+                    channel_obj = guild.get_channel_or_thread(payload.channel_id)
+                    if channel_obj is None:
+                        channel_obj = await self._resolve_channel(payload.channel_id)
+                    if channel_obj is not None and hasattr(channel_obj, "permissions_for"):
+                        if channel_obj.permissions_for(member).manage_messages:  # type: ignore[union-attr]
+                            is_moderator = True
 
         if not is_author and not is_moderator:
             return

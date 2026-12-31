@@ -73,6 +73,7 @@ class Config:
     min_free_space_gb: float
     min_free_ram_mb: int
     max_concurrent_jobs: int
+    max_concurrent_encodes: int
 
     max_comment_length: int
     default_view_mode: str
@@ -115,7 +116,7 @@ def load_config(env_path: Path | str | None = None, require_token: bool = True) 
     raw_data_dir = Path(os.getenv("DATA_DIR", "./data").strip() or "./data")
     data_dir = raw_data_dir if raw_data_dir.is_absolute() else (base_dir / raw_data_dir).resolve()
 
-    raw_temp_dir = Path(os.getenv("TEMP_DIR", "/tmp/xbot_compress").strip() or "/tmp/xbot_compress")
+    raw_temp_dir = Path(os.getenv("TEMP_DIR", "./tmp").strip() or "./tmp")
     temp_dir = raw_temp_dir if raw_temp_dir.is_absolute() else (base_dir / raw_temp_dir).resolve()
 
     raw_cookies_dir = Path(os.getenv("COOKIES_DIR", "./config/cookies").strip() or "./config/cookies")
@@ -166,8 +167,9 @@ def load_config(env_path: Path | str | None = None, require_token: bool = True) 
         cookie_cooldown_sec=cookie_cooldown_sec,
         allow_anonymous_fallback=allow_anonymous_fallback,
         min_free_space_gb=_parse_float(os.getenv("MIN_FREE_SPACE_GB"), 5.0, minimum=0.0),
-        min_free_ram_mb=_parse_int(os.getenv("MIN_FREE_RAM_MB"), 512, minimum=0),
+        min_free_ram_mb=_parse_int(os.getenv("MIN_FREE_RAM_MB"), 256, minimum=0),
         max_concurrent_jobs=_parse_int(os.getenv("MAX_CONCURRENT_JOBS"), 2, minimum=1),
+        max_concurrent_encodes=_parse_int(os.getenv("MAX_CONCURRENT_ENCODES"), 1, minimum=1),
         max_comment_length=_parse_int(os.getenv("MAX_COMMENT_LENGTH"), 50, minimum=0),
         default_view_mode=default_view_mode,
         video_codec=video_codec,

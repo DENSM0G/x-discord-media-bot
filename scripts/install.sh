@@ -30,7 +30,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 echo "[4/6] Preparing directories and .env configuration..."
-mkdir -p data config/cookies
+mkdir -p data tmp config/cookies
 if [ ! -f .env ]; then
     cp .env.example .env
     echo "Created .env from .env.example. Make sure to set DISCORD_TOKEN and PUBLIC_BASE_URL!"
@@ -53,6 +53,8 @@ WorkingDirectory=${PROJECT_DIR}
 Environment=LANG=en_US.UTF-8
 Environment=LC_ALL=en_US.UTF-8
 Environment=PYTHONUTF8=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 EnvironmentFile=${PROJECT_DIR}/.env
 ExecStart=${PROJECT_DIR}/.venv/bin/python -m app.main
 Restart=always

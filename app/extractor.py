@@ -341,9 +341,24 @@ async def _run_subprocess(
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
         await proc.communicate()
         raise ExtractionError(f"Extractor timed out after {int(timeout)}s")
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await proc.communicate()
+        except Exception:
+            pass
+        raise
 
     return (
         proc.returncode or 0,
@@ -503,17 +518,24 @@ async def _probe_with_gallery_dl(
     return await cookie_pool.execute(_attempt, context_label=f"gallery-dl {url}")
 
 
-def _create_cdn_session(config: Config) -> tuple[aiohttp.ClientSession, str | None]:
-    connector: aiohttp.BaseConnector | None = None
+def create_cdn_session(config: Config) -> tuple[aiohttp.ClientSession, str | None]:
+    """Creates a reusable aiohttp.ClientSession with bounded connection pool for CDN streaming."""
+    connector: aiohttp.BaseConnector
     http_proxy: str | None = None
 
-    if config.proxy_url:
-        if config.proxy_url.lower().startswith(("socks4://", "socks5://", "socks5h://")):
-            from aiohttp_socks import ProxyConnector
+    if config.proxy_url and config.proxy_url.lower().startswith(("socks4://", "socks5://", "socks5h://")):
+        from aiohttp_socks import ProxyConnector
 
-            normalized = config.proxy_url.replace("socks5h://", "socks5://", 1)
-            connector = ProxyConnector.from_url(normalized, rdns=True)
-        else:
+        normalized = config.proxy_url.replace("socks5h://", "socks5://", 1)
+        connector = ProxyConnector.from_url(
+            normalized,
+            rdns=True,
+            limit=8,
+            limit_per_host=4,
+        )
+    else:
+        connector = aiohttp.TCPConnector(limit=8, limit_per_host=4)
+        if config.proxy_url:
             http_proxy = config.proxy_url
 
     timeout = aiohttp.ClientTimeout(total=180, connect=30, sock_read=60)
@@ -533,10 +555,13 @@ async def _download_media_from_cdn(
     media_items: list[dict[str, Any]],
     staging_dir: Path,
     config: Config,
+    *,
+    cdn_session: aiohttp.ClientSession | None = None,
+    cdn_http_proxy: str | None = None,
 ) -> tuple[list[Path], set[str]]:
     """
     Streams selected direct CDN media URLs straight to disk in staging_dir via aiohttp
-    (with remote-DNS SOCKS5 proxy support when configured) to keep RAM usage minimal.
+    (reusing the service-wide ClientSession/ProxyConnector when provided).
     """
     if not media_items:
         raise _CDNDownloadError("No media items to download from CDN.")
@@ -546,54 +571,63 @@ async def _download_media_from_cdn(
         if not _is_direct_cdn_url(media_url):
             raise _CDNDownloadError(f"Non-direct or streaming media URL encountered: {media_url[:120]}")
 
-    session, http_proxy = _create_cdn_session(config)
+    owns_session = cdn_session is None or cdn_session.closed
+    if owns_session:
+        session, http_proxy = create_cdn_session(config)
+    else:
+        assert cdn_session is not None
+        session = cdn_session
+        http_proxy = cdn_http_proxy
+
     downloaded_files: list[Path] = []
     gif_filenames: set[str] = set()
 
     try:
-        async with session:
-            for idx, item in enumerate(media_items, start=1):
-                media_url = str(item.get("_media_url") or "").strip()
-                req_kwargs: dict[str, Any] = {"allow_redirects": True}
-                if http_proxy:
-                    req_kwargs["proxy"] = http_proxy
+        for idx, item in enumerate(media_items, start=1):
+            media_url = str(item.get("_media_url") or "").strip()
+            req_kwargs: dict[str, Any] = {"allow_redirects": True}
+            if http_proxy:
+                req_kwargs["proxy"] = http_proxy
 
-                try:
-                    async with session.get(media_url, **req_kwargs) as resp:
-                        if resp.status != 200:
-                            raise _CDNDownloadError(
-                                f"CDN returned HTTP {resp.status} for {media_url[:120]}"
-                            )
+            try:
+                async with session.get(media_url, **req_kwargs) as resp:
+                    if resp.status != 200:
+                        raise _CDNDownloadError(
+                            f"CDN returned HTTP {resp.status} for {media_url[:120]}"
+                        )
 
-                        ext = _resolve_media_extension(item, media_url, resp.headers.get("Content-Type"))
-                        if not ext:
-                            raise _CDNDownloadError(
-                                f"Could not determine valid media extension "
-                                f"(Content-Type={resp.headers.get('Content-Type')}) for {media_url[:120]}"
-                            )
+                    ext = _resolve_media_extension(item, media_url, resp.headers.get("Content-Type"))
+                    if not ext:
+                        raise _CDNDownloadError(
+                            f"Could not determine valid media extension "
+                            f"(Content-Type={resp.headers.get('Content-Type')}) for {media_url[:120]}"
+                        )
 
-                        dest_path = staging_dir / f"{idx:02d}_cdn{ext}"
-                        bytes_written = 0
-                        with dest_path.open("wb") as out_file:
-                            async for chunk in resp.content.iter_chunked(CDN_CHUNK_SIZE):
-                                if chunk:
-                                    out_file.write(chunk)
-                                    bytes_written += len(chunk)
+                    dest_path = staging_dir / f"{idx:02d}_cdn{ext}"
+                    bytes_written = 0
+                    with dest_path.open("wb") as out_file:
+                        async for chunk in resp.content.iter_chunked(CDN_CHUNK_SIZE):
+                            if chunk:
+                                out_file.write(chunk)
+                                bytes_written += len(chunk)
 
-                        if bytes_written <= 0 or not dest_path.is_file() or dest_path.stat().st_size <= 0:
-                            dest_path.unlink(missing_ok=True)
-                            raise _CDNDownloadError(f"Empty file received from CDN for {media_url[:120]}")
+                    if bytes_written <= 0 or not dest_path.is_file() or dest_path.stat().st_size <= 0:
+                        dest_path.unlink(missing_ok=True)
+                        raise _CDNDownloadError(f"Empty file received from CDN for {media_url[:120]}")
 
-                        downloaded_files.append(dest_path)
-                        if _is_gif_media_item(item, ext):
-                            gif_filenames.add(dest_path.name)
-                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-                    raise _CDNDownloadError(f"CDN download failed for {media_url[:120]}: {exc}") from exc
+                    downloaded_files.append(dest_path)
+                    if _is_gif_media_item(item, ext):
+                        gif_filenames.add(dest_path.name)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                raise _CDNDownloadError(f"CDN download failed for {media_url[:120]}: {exc}") from exc
 
         return downloaded_files, gif_filenames
     except Exception:
         _clear_directory(staging_dir)
         raise
+    finally:
+        if owns_session and not session.closed:
+            await session.close()
 
 
 def _collect_media_files(directory: Path) -> list[Path]:
@@ -673,6 +707,9 @@ async def extract_post(
     target_dir: Path,
     config: Config,
     cookie_pool: CookiePool | None = None,
+    *,
+    cdn_session: aiohttp.ClientSession | None = None,
+    cdn_http_proxy: str | None = None,
 ) -> ExtractedPost:
     """
     Extracts metadata and media from an X post in a single X API request:
@@ -758,6 +795,8 @@ async def extract_post(
                     active_media_items,
                     staging_dir,
                     config,
+                    cdn_session=cdn_session,
+                    cdn_http_proxy=cdn_http_proxy,
                 )
             except _CDNDownloadError as exc:
                 gallery_err = exc
