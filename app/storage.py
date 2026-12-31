@@ -25,6 +25,7 @@ TRANSLIT_MAP: dict[str, str] = {
 }
 
 TOKEN_ALPHABET = string.ascii_lowercase + string.digits
+FOLDER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 @dataclass
@@ -57,6 +58,7 @@ class QueuedJob:
     parent_channel_id: int | None = None
     next_url_index: int = 0
     created_at_ts: int = field(default_factory=lambda: int(time.time()))
+    priority: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -81,6 +83,7 @@ class QueuedJob:
                 ),
                 next_url_index=max(0, int(raw.get("next_url_index", 0))),
                 created_at_ts=int(raw.get("created_at_ts", int(time.time()))),
+                priority=int(raw.get("priority", 1)),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -138,6 +141,10 @@ class StorageManager:
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._load_queue()
+
+    def update_min_free_space(self, min_free_space_bytes: int) -> None:
+        with self._lock:
+            self.min_free_space_bytes = max(0, int(min_free_space_bytes))
 
     # ------------------------------------------------------------------
     # Internal atomic JSON & size helpers
@@ -224,6 +231,14 @@ class StorageManager:
         ordered = sorted(self._queued_jobs.values(), key=lambda j: (j.created_at_ts, j.message_id))
         self._write_json_atomic(self.queue_file, [job.to_dict() for job in ordered])
 
+    def has_queued_job(self, message_id: int) -> bool:
+        with self._lock:
+            return int(message_id) in self._queued_jobs
+
+    def get_pending_queue_count(self) -> int:
+        with self._lock:
+            return len(self._queued_jobs)
+
     def enqueue_job(self, job: QueuedJob) -> None:
         with self._lock:
             self._queued_jobs[job.message_id] = job
@@ -247,6 +262,18 @@ class StorageManager:
         with self._lock:
             return sorted(self._queued_jobs.values(), key=lambda j: (j.created_at_ts, j.message_id))
 
+    def clear_pending_jobs(self, *, exclude_message_ids: set[int] | None = None) -> int:
+        """Removes all queued jobs except any currently running message IDs."""
+        excluded = {int(mid) for mid in (exclude_message_ids or set())}
+        with self._lock:
+            to_remove = [mid for mid in self._queued_jobs if mid not in excluded]
+            if not to_remove:
+                return 0
+            for mid in to_remove:
+                self._queued_jobs.pop(mid, None)
+            self._save_queue()
+            return len(to_remove)
+
     # ------------------------------------------------------------------
     # Post folder allocation & registration
     # ------------------------------------------------------------------
@@ -269,6 +296,10 @@ class StorageManager:
     def release_active_folder(self, folder_name: str) -> None:
         with self._lock:
             self.active_folders.discard(folder_name)
+
+    def is_folder_active(self, folder_name: str) -> bool:
+        with self._lock:
+            return folder_name in self.active_folders
 
     def generate_unique_route(self, display_name: str, user_id: int) -> tuple[str, str]:
         """Generates a unique (url_username, url_token) pair."""
@@ -338,7 +369,7 @@ class StorageManager:
                 self.message_to_folder[int(msg_id)] = folder_name
 
     # ------------------------------------------------------------------
-    # Lookups & safe file resolution
+    # Lookups & strict whitelisted file resolution
     # ------------------------------------------------------------------
 
     def load_meta(self, folder_name: str) -> dict[str, Any] | None:
@@ -373,15 +404,47 @@ class StorageManager:
         return self.load_meta(folder_name)
 
     def resolve_media_path(self, username: str, token: str, relative_path: str) -> Path | None:
-        """Safely resolves a media path while blocking path traversal attempts."""
+        """
+        Safely resolves a public media path strictly against the post's meta.json
+        files whitelist (only declared `filename` and `preview` entries are served).
+        Blocks meta.json, temporary files, hidden files, and path traversal attempts.
+        """
+        if not relative_path:
+            return None
+
         folder_name = self.get_folder_name_by_route(username, token)
         if not folder_name:
             return None
 
-        folder_root = (self.data_dir / folder_name).resolve()
-        candidate = (folder_root / relative_path).resolve()
+        meta = self.load_meta(folder_name)
+        if not meta:
+            return None
 
-        if not candidate.is_relative_to(folder_root) or not candidate.is_file():
+        folder_root = (self.data_dir / folder_name).resolve()
+        allowed_paths: set[Path] = set()
+        for item in meta.get("files") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("filename", "preview"):
+                rel = item.get(key)
+                if not rel or not isinstance(rel, str):
+                    continue
+                try:
+                    resolved_item = (folder_root / rel).resolve()
+                except OSError:
+                    continue
+                if resolved_item.is_relative_to(folder_root):
+                    allowed_paths.add(resolved_item)
+
+        if not allowed_paths:
+            return None
+
+        try:
+            candidate = (folder_root / relative_path).resolve()
+        except OSError:
+            return None
+
+        if candidate not in allowed_paths or not candidate.is_relative_to(folder_root) or not candidate.is_file():
             return None
         return candidate
 
@@ -407,9 +470,252 @@ class StorageManager:
 
         return resolved
 
+    def resolve_admin_thumbnail(self, folder_name: str) -> Path | None:
+        """
+        Safely resolves the best thumbnail image (first WebP preview or image)
+        for an archived post strictly against meta["files"].
+        """
+        cleaned = str(folder_name or "").strip()
+        if not cleaned or ".." in cleaned or not FOLDER_NAME_RE.match(cleaned):
+            return None
+
+        data_root = self.data_dir.resolve()
+        folder_root = (data_root / cleaned).resolve()
+        if not folder_root.is_relative_to(data_root) or folder_root == data_root or not folder_root.is_dir():
+            return None
+
+        meta = self.load_meta(cleaned)
+        if not meta:
+            return None
+
+        files = meta.get("files") or []
+        # Pass 1: prefer lightweight WebP previews
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            prev_rel = item.get("preview")
+            if isinstance(prev_rel, str) and prev_rel:
+                try:
+                    cand = (folder_root / prev_rel).resolve()
+                except OSError:
+                    continue
+                if cand.is_relative_to(folder_root) and cand.is_file():
+                    return cand
+
+        # Pass 2: fallback to first static image file
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "image":
+                fname = item.get("filename")
+                if isinstance(fname, str) and fname:
+                    try:
+                        cand = (folder_root / fname).resolve()
+                    except OSError:
+                        continue
+                    if cand.is_relative_to(folder_root) and cand.is_file():
+                        return cand
+
+        return None
+
+    def list_posts(
+        self,
+        *,
+        search: str = "",
+        sort: str = "newest",
+        page: int = 1,
+        per_page: int = 24,
+        public_base_url: str = "",
+    ) -> dict[str, Any]:
+        """Returns a paginated, searchable archive listing with FIFO positions and thumbnail flags."""
+        with self._lock:
+            ordered_folders = sorted(self.folder_sizes.keys())
+            sizes_snapshot = dict(self.folder_sizes)
+            active_snapshot = set(self.active_folders)
+
+        total_all = len(ordered_folders)
+        fifo_map = {name: idx + 1 for idx, name in enumerate(ordered_folders)}
+        query = str(search or "").strip().lower()
+        base_url = str(public_base_url or "").rstrip("/")
+
+        records: list[dict[str, Any]] = []
+        for folder_name in ordered_folders:
+            meta = self.load_meta(folder_name)
+            if not meta:
+                continue
+
+            discord_info = meta.get("discord") if isinstance(meta.get("discord"), dict) else {}
+            url_username = str(meta.get("url_username") or "")
+            url_token = str(meta.get("url_token") or "")
+            author_name = str(meta.get("author_name") or "")
+            author_handle = str(meta.get("author_handle") or "")
+            post_text = str(meta.get("post_text") or "")
+            user_comment = str(meta.get("user_comment") or "")
+            tweet_id = str(meta.get("tweet_id") or "")
+            sender_name = str(discord_info.get("author_display_name") or "")
+
+            if query:
+                haystack = " ".join((
+                    folder_name,
+                    url_username,
+                    url_token,
+                    author_name,
+                    author_handle,
+                    sender_name,
+                    tweet_id,
+                    post_text,
+                    user_comment,
+                )).lower()
+                if query not in haystack:
+                    continue
+
+            files = meta.get("files") if isinstance(meta.get("files"), list) else []
+            images_cnt = 0
+            videos_cnt = 0
+            gifs_cnt = 0
+            has_thumb = False
+            for item in files:
+                if not isinstance(item, dict):
+                    continue
+                mtype = str(item.get("type") or "image")
+                if mtype == "video":
+                    videos_cnt += 1
+                elif mtype == "gif":
+                    gifs_cnt += 1
+                else:
+                    images_cnt += 1
+                if not has_thumb and (item.get("preview") or mtype == "image"):
+                    has_thumb = True
+
+            gallery_url = str(discord_info.get("gallery_url") or "")
+            if not gallery_url and base_url and url_username and url_token:
+                gallery_url = f"{base_url}/{url_username}/{url_token}"
+
+            created_ts = meta.get("created_at_ts")
+            if not isinstance(created_ts, int):
+                try:
+                    created_ts = int(datetime.fromisoformat(str(meta.get("created_at") or "")).timestamp())
+                except ValueError:
+                    created_ts = 0
+
+            snippet = post_text.strip()
+            if len(snippet) > 220:
+                snippet = snippet[:219].rstrip() + "…"
+
+            msg_ids = discord_info.get("bot_message_ids")
+            msg_count = len(msg_ids) if isinstance(msg_ids, list) else 0
+
+            records.append({
+                "folder_name": folder_name,
+                "url_username": url_username,
+                "url_token": url_token,
+                "gallery_url": gallery_url,
+                "original_url": str(meta.get("original_url") or ""),
+                "tweet_id": tweet_id,
+                "author_name": author_name or "Unknown",
+                "author_handle": author_handle,
+                "post_text": snippet,
+                "user_comment": user_comment,
+                "created_at_ts": created_ts,
+                "size_bytes": int(sizes_snapshot.get(folder_name, 0)),
+                "fifo_position": fifo_map[folder_name],
+                "total_posts": total_all,
+                "is_active": folder_name in active_snapshot,
+                "has_thumb": has_thumb,
+                "thumb_url": f"/api/posts/{folder_name}/thumb" if has_thumb else None,
+                "extractor_used": str(meta.get("extractor_used") or ""),
+                "counts": {
+                    "total": len(files),
+                    "images": images_cnt,
+                    "videos": videos_cnt,
+                    "gifs": gifs_cnt,
+                },
+                "discord": {
+                    "guild_id": discord_info.get("guild_id"),
+                    "channel_id": discord_info.get("channel_id"),
+                    "author_id": discord_info.get("author_id"),
+                    "author_display_name": sender_name or url_username,
+                    "bot_message_ids_count": msg_count,
+                },
+            })
+
+        sort_key = str(sort or "newest").strip().lower()
+        if sort_key in {"oldest", "fifo"}:
+            records.sort(key=lambda r: r["folder_name"])
+        elif sort_key == "largest":
+            records.sort(key=lambda r: (r["size_bytes"], r["folder_name"]), reverse=True)
+        else:
+            records.sort(key=lambda r: r["folder_name"], reverse=True)
+
+        safe_per_page = max(1, min(100, int(per_page)))
+        total_filtered = len(records)
+        total_pages = max(1, (total_filtered + safe_per_page - 1) // safe_per_page)
+        safe_page = max(1, min(total_pages, int(page)))
+
+        start = (safe_page - 1) * safe_per_page
+        page_items = records[start : start + safe_per_page]
+
+        return {
+            "items": page_items,
+            "total": total_filtered,
+            "total_all": total_all,
+            "page": safe_page,
+            "per_page": safe_per_page,
+            "total_pages": total_pages,
+            "disk": self.get_disk_summary(),
+        }
+
     # ------------------------------------------------------------------
-    # Dynamic disk & FIFO queue statistics (for web gallery footer)
+    # Dynamic disk & FIFO queue statistics (for web gallery & admin API)
     # ------------------------------------------------------------------
+
+    def get_user_disk_usage_map(self) -> dict[int, dict[str, int]]:
+        """Aggregates current on-disk posts count and folder bytes per Discord author_id."""
+        with self._lock:
+            sizes_snapshot = dict(self.folder_sizes)
+
+        usage_map: dict[int, dict[str, int]] = {}
+        for folder_name, size_bytes in sizes_snapshot.items():
+            meta = self.load_meta(folder_name)
+            if not meta:
+                continue
+            discord_info = meta.get("discord")
+            if not isinstance(discord_info, dict):
+                continue
+            raw_uid = discord_info.get("author_id")
+            if raw_uid is None:
+                continue
+            try:
+                uid = int(raw_uid)
+            except (TypeError, ValueError):
+                continue
+            entry = usage_map.get(uid)
+            if entry is None:
+                usage_map[uid] = {"disk_posts": 1, "disk_bytes": int(size_bytes)}
+            else:
+                entry["disk_posts"] += 1
+                entry["disk_bytes"] += int(size_bytes)
+        return usage_map
+
+    def get_disk_summary(self) -> dict[str, Any]:
+        with self._lock:
+            posts_count = len(self.folder_sizes)
+            used_by_posts_bytes = sum(self.folder_sizes.values())
+            min_free = self.min_free_space_bytes
+            active_folders_count = len(self.active_folders)
+
+        usage = shutil.disk_usage(self.data_dir)
+        headroom = max(0, usage.free - min_free)
+        return {
+            "free_bytes": usage.free,
+            "total_bytes": usage.total,
+            "used_bytes": usage.used,
+            "used_by_posts_bytes": used_by_posts_bytes,
+            "min_free_bytes": min_free,
+            "headroom_bytes": headroom,
+            "posts_count": posts_count,
+            "active_folders_count": active_folders_count,
+        }
 
     def get_post_storage_status(self, folder_name: str) -> StorageQueueStatus | None:
         """Calculates current disk space and exact FIFO cleanup queue position for a post."""
@@ -429,9 +735,10 @@ class StorageManager:
             older_bytes = sum(self.folder_sizes[name] for name in ordered_folders[:index])
             current_bytes = self.folder_sizes[folder_name]
             total_storage_bytes = sum(self.folder_sizes.values())
+            min_free = self.min_free_space_bytes
 
         usage = shutil.disk_usage(self.data_dir)
-        headroom = max(0, usage.free - self.min_free_space_bytes)
+        headroom = max(0, usage.free - min_free)
 
         return StorageQueueStatus(
             folder_name=folder_name,
@@ -443,7 +750,7 @@ class StorageManager:
             total_storage_bytes=total_storage_bytes,
             disk_free_bytes=usage.free,
             disk_total_bytes=usage.total,
-            min_free_space_bytes=self.min_free_space_bytes,
+            min_free_space_bytes=min_free,
             headroom_bytes=headroom,
         )
 
@@ -582,13 +889,14 @@ class StorageManager:
         meets the configured threshold. Returns Discord notices for edited posts.
         """
         notices: list[DeletedPostNotice] = []
-        if self.min_free_space_bytes <= 0:
-            return notices
-
         with self._lock:
+            min_free = self.min_free_space_bytes
+            if min_free <= 0:
+                return notices
+
             while True:
                 free_bytes = shutil.disk_usage(self.data_dir).free
-                if free_bytes >= self.min_free_space_bytes:
+                if free_bytes >= min_free:
                     break
 
                 candidates = [

@@ -6,14 +6,17 @@ import re
 import shutil
 import time
 import weakref
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import discord
 
 from app.config import Config
+from app.config_manager import ResizableSemaphore
+from app.controller import BotMode
 from app.cookies import CookiePool
 from app.extractor import ExtractionError, ExtractedPost, analyze_user_message, extract_post
 from app.media_processor import (
@@ -25,6 +28,10 @@ from app.media_processor import (
 )
 from app.storage import DeletedPostNotice, QueuedJob, StorageManager
 
+if TYPE_CHECKING:
+    from app.config_manager import ConfigManager
+    from app.telemetry import TelemetryManager
+
 logger = logging.getLogger(__name__)
 
 WEBHOOK_NAME = "xBot-Relay"
@@ -35,6 +42,7 @@ PENDING_EMOJI = "⏳"
 DISCORD_MAX_CONTENT = 2000
 DELETION_MARKER_RESERVE = 60
 MAX_ATTACHMENTS_PER_MESSAGE = 10
+IGNORE_NOTICE_DELETE_AFTER_SEC = 10.0
 
 
 def _sanitize_webhook_username(display_name: str) -> str:
@@ -42,7 +50,6 @@ def _sanitize_webhook_username(display_name: str) -> str:
     cleaned = re.sub(r"\s+", " ", (display_name or "").strip())
     if not cleaned:
         return "User"
-    # Discord forbids 'discord' and 'clyde' substrings in webhook usernames
     cleaned = re.sub(r"discord", "d\u200biscord", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"clyde", "c\u200blyde", cleaned, flags=re.IGNORECASE)
     if cleaned.lower() in {"everyone", "here"}:
@@ -122,9 +129,8 @@ def _build_first_message_content(
 
     header_block = "\n".join(header_lines)
     footer_block = "\n".join(footer_lines)
-    fixed_len = len(header_block) + len(footer_block) + 4  # spacing newlines
+    fixed_len = len(header_block) + len(footer_block) + 4
 
-    # If long external URLs in user_comment pushed the fixed part near the limit, trim safely
     if fixed_len > effective_limit - 40 and user_comment:
         overflow = fixed_len - (effective_limit - 40)
         trimmed_comment = user_comment[: max(0, len(user_comment) - overflow - 3)].rstrip() + "…"
@@ -220,6 +226,9 @@ class XMediaBot(discord.Client):
         storage: StorageManager,
         cookie_pool: CookiePool,
         *,
+        config_manager: ConfigManager | None = None,
+        get_mode: Callable[[], BotMode] | None = None,
+        telemetry: TelemetryManager | None = None,
         connector: Any | None = None,
         proxy: str | None = None,
         cdn_session: aiohttp.ClientSession | None = None,
@@ -241,20 +250,50 @@ class XMediaBot(discord.Client):
             client_kwargs["proxy"] = proxy
 
         super().__init__(**client_kwargs)
-        self.config = config
+        self._static_config = config
+        self._config_manager = config_manager
+        self._get_mode: Callable[[], BotMode] = get_mode or (lambda: BotMode.RUNNING)
+        self._telemetry = telemetry
+
         self.storage = storage
         self.cookie_pool = cookie_pool
         self._cdn_session = cdn_session
         self._cdn_http_proxy = cdn_http_proxy
 
-        self._global_semaphore = asyncio.Semaphore(config.max_concurrent_jobs)
-        self._encode_semaphore = asyncio.Semaphore(config.max_concurrent_encodes)
-        self._encode_coordinator = EncodeCoordinator(self._encode_semaphore)
+        self._global_semaphore = ResizableSemaphore(config.max_concurrent_jobs)
+        self._encode_semaphore = ResizableSemaphore(config.max_concurrent_encodes)
+        self._encode_coordinator = EncodeCoordinator(self._encode_semaphore)  # type: ignore[arg-type]
         self._channel_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self._webhook_cache: dict[int, discord.Webhook] = {}
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._enqueued_message_ids: set[int] = set()
+        self._running_jobs: dict[int, dict[str, Any]] = {}
         self._startup_done = False
+
+    @property
+    def config(self) -> Config:
+        if self._config_manager is not None:
+            return self._config_manager.current
+        return self._static_config
+
+    @property
+    def active_jobs_count(self) -> int:
+        return len(self._running_jobs)
+
+    @property
+    def active_encodes_count(self) -> int:
+        return int(self._encode_coordinator.active_encodes)
+
+    def get_active_jobs(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._running_jobs.values()]
+
+    def apply_config_update(self, new_config: Config, changed_keys: set[str]) -> None:
+        if "MAX_CONCURRENT_JOBS" in changed_keys:
+            self._global_semaphore.set_limit(new_config.max_concurrent_jobs)
+            logger.info("Hot-reload: MAX_CONCURRENT_JOBS -> %d", new_config.max_concurrent_jobs)
+        if "MAX_CONCURRENT_ENCODES" in changed_keys:
+            self._encode_semaphore.set_limit(new_config.max_concurrent_encodes)
+            logger.info("Hot-reload: MAX_CONCURRENT_ENCODES -> %d", new_config.max_concurrent_encodes)
 
     def _get_channel_lock(self, channel_id: int) -> asyncio.Lock:
         lock = self._channel_locks.get(channel_id)
@@ -269,8 +308,47 @@ class XMediaBot(discord.Client):
         task.add_done_callback(self._active_tasks.discard)
         return task
 
+    async def _apply_presence_for_mode(self, mode: BotMode) -> None:
+        if self.is_closed() or not self.is_ready():
+            return
+        status_map = {
+            BotMode.RUNNING: discord.Status.online,
+            BotMode.PAUSED_QUEUE: discord.Status.idle,
+            BotMode.PAUSED_IGNORE: discord.Status.dnd,
+        }
+        target_status = status_map.get(mode)
+        if target_status is None:
+            return
+        try:
+            await self.change_presence(status=target_status)
+        except discord.DiscordException as exc:
+            logger.debug("Could not update Discord presence for mode %s: %s", mode.value, exc)
+
+    def resume_queued_jobs(self) -> int:
+        """Schedules all persisted jobs in queue.json that are not already scheduled."""
+        if self._get_mode() != BotMode.RUNNING:
+            return 0
+        restored_jobs = self.storage.list_queued_jobs()
+        scheduled = 0
+        for job in restored_jobs:
+            if job.message_id not in self._enqueued_message_ids:
+                self._enqueued_message_ids.add(job.message_id)
+                self._spawn_task(self._process_queued_job(job))
+                scheduled += 1
+        if scheduled:
+            logger.info("Scheduled %d pending job(s) from queue.json.", scheduled)
+        return scheduled
+
+    async def on_mode_changed(self, new_mode: BotMode) -> None:
+        """Called by BotController whenever mode changes between online states."""
+        await self._apply_presence_for_mode(new_mode)
+        if new_mode == BotMode.RUNNING:
+            self.resume_queued_jobs()
+
     async def on_ready(self) -> None:
         logger.info("Discord bot connected as %s (id=%s)", self.user, self.user.id if self.user else "?")
+        current_mode = self._get_mode()
+        await self._apply_presence_for_mode(current_mode)
 
         if not self._startup_done:
             self._startup_done = True
@@ -279,13 +357,16 @@ class XMediaBot(discord.Client):
                 self.storage.pending_discord_notices.clear()
                 self._spawn_task(self.apply_deleted_notices(pending))
 
-            restored_jobs = self.storage.list_queued_jobs()
-            if restored_jobs:
-                logger.info("Resuming %d persisted job(s) from queue.json...", len(restored_jobs))
-                for job in restored_jobs:
-                    if job.message_id not in self._enqueued_message_ids:
-                        self._enqueued_message_ids.add(job.message_id)
-                        self._spawn_task(self._process_queued_job(job))
+            if current_mode == BotMode.RUNNING:
+                self.resume_queued_jobs()
+            else:
+                pending_count = self.storage.get_pending_queue_count()
+                if pending_count:
+                    logger.info(
+                        "Bot started in mode %s — keeping %d persisted job(s) paused in queue.json.",
+                        current_mode.value,
+                        pending_count,
+                    )
 
     # ------------------------------------------------------------------
     # Webhook helpers
@@ -306,7 +387,6 @@ class XMediaBot(discord.Client):
         self,
         channel: discord.abc.Messageable,
     ) -> tuple[discord.Webhook | None, discord.Thread | None]:
-        """Returns (webhook, thread_or_None) for TextChannel/Forum Thread, or (None, None) if unavailable."""
         thread: discord.Thread | None = None
         parent: Any = channel
 
@@ -355,10 +435,6 @@ class XMediaBot(discord.Client):
         username: str,
         avatar_url: str | None,
     ) -> list[int]:
-        """
-        Sends one message (or recursively splits attachments if Discord returns 413 Payload Too Large).
-        Always closes all opened discord.File handles in `finally` before returning or retrying.
-        """
         files = [
             discord.File(str(att.send_path), filename=att.send_path.name)
             for att in attachments
@@ -468,7 +544,8 @@ class XMediaBot(discord.Client):
         if not message.content:
             return
 
-        analysis = analyze_user_message(message.content, self.config.max_comment_length)
+        cfg = self.config
+        analysis = analyze_user_message(message.content, cfg.max_comment_length)
         if not analysis.x_urls:
             return
 
@@ -477,13 +554,28 @@ class XMediaBot(discord.Client):
                 "Ignoring message %d: text without URLs is %d chars (> %d limit).",
                 message.id,
                 analysis.text_length_without_urls,
-                self.config.max_comment_length,
+                cfg.max_comment_length,
             )
             return
 
-        if message.id in self._enqueued_message_ids:
+        mode = self._get_mode()
+        if mode == BotMode.STOPPED:
             return
-        self._enqueued_message_ids.add(message.id)
+
+        if mode == BotMode.PAUSED_IGNORE:
+            notice = cfg.bot_ignore_notice_text
+            try:
+                await message.reply(
+                    notice,
+                    mention_author=True,
+                    delete_after=IGNORE_NOTICE_DELETE_AFTER_SEC,
+                )
+            except discord.DiscordException as exc:
+                logger.warning("Could not send PAUSED_IGNORE reply for message %d: %s", message.id, exc)
+            return
+
+        if message.id in self._enqueued_message_ids or self.storage.has_queued_job(message.id):
+            return
 
         try:
             await message.add_reaction(PENDING_EMOJI)
@@ -507,19 +599,50 @@ class XMediaBot(discord.Client):
             next_url_index=0,
         )
         self.storage.enqueue_job(job)
+
+        if mode == BotMode.PAUSED_QUEUE:
+            logger.info("PAUSED_QUEUE: persisted message %d (%d link(s)) in queue.json.", message.id, len(job.urls))
+            return
+
+        self._enqueued_message_ids.add(message.id)
         self._spawn_task(self._process_queued_job(job))
 
     async def _process_queued_job(self, job: QueuedJob) -> None:
         channel_lock = self._get_channel_lock(job.channel_id)
         try:
             async with channel_lock:
+                if self._get_mode() != BotMode.RUNNING or not self.storage.has_queued_job(job.message_id):
+                    return
                 async with self._global_semaphore:
-                    await self._execute_job(job)
+                    if self._get_mode() != BotMode.RUNNING or not self.storage.has_queued_job(job.message_id):
+                        return
+                    self._running_jobs[job.message_id] = {
+                        "message_id": job.message_id,
+                        "channel_id": job.channel_id,
+                        "guild_id": job.guild_id,
+                        "author_id": job.author_id,
+                        "author_display_name": job.author_display_name,
+                        "urls": list(job.urls),
+                        "current_url_index": job.next_url_index,
+                        "stage": "starting",
+                        "started_at_ts": int(time.time()),
+                    }
+                    try:
+                        await self._execute_job(job)
+                    finally:
+                        self._running_jobs.pop(job.message_id, None)
         except Exception:
             logger.exception("Unexpected error while processing job for message %d", job.message_id)
             self.storage.dequeue_job(job.message_id)
         finally:
             self._enqueued_message_ids.discard(job.message_id)
+
+    def _set_job_stage(self, message_id: int, stage: str, url_index: int | None = None) -> None:
+        info = self._running_jobs.get(message_id)
+        if info is not None:
+            info["stage"] = stage
+            if url_index is not None:
+                info["current_url_index"] = url_index
 
     async def _execute_job(self, job: QueuedJob) -> None:
         channel = await self._resolve_channel(job.channel_id)
@@ -619,30 +742,36 @@ class XMediaBot(discord.Client):
         folder_path: Path | None = None
         temp_job_dir: Path | None = None
         registered = False
+        cfg = self.config
+        started_mono = time.monotonic()
+        encode_ms = 0
+        extracted: ExtractedPost | None = None
 
         try:
             folder_path = self.storage.allocate_post_folder()
-            temp_job_dir = self.config.temp_dir / folder_path.name
+            temp_job_dir = cfg.temp_dir / folder_path.name
 
+            self._set_job_stage(job.message_id, "extracting", link_index - 1)
             extracted = await extract_post(
                 url,
                 folder_path,
-                self.config,
+                cfg,
                 self.cookie_pool,
                 cdn_session=self._cdn_session,
                 cdn_http_proxy=self._cdn_http_proxy,
             )
+            self._set_job_stage(job.message_id, "probing", link_index - 1)
             files_meta = await process_downloaded_media(
                 folder_path=folder_path,
                 raw_files=extracted.files,
-                config=self.config,
+                config=cfg,
                 gif_filenames=extracted.gif_filenames,
             )
             if not files_meta:
                 raise ExtractionError("No valid media files left after probing.")
 
             url_username, url_token = self.storage.generate_unique_route(display_name, job.author_id)
-            gallery_url = f"{self.config.public_base_url}/{url_username}/{url_token}"
+            gallery_url = f"{cfg.public_base_url}/{url_username}/{url_token}"
             created_ts = int(time.time())
 
             meta: dict[str, Any] = {
@@ -670,14 +799,17 @@ class XMediaBot(discord.Client):
             self.storage.register_post(folder_path, meta)
             registered = True
 
+            self._set_job_stage(job.message_id, "encoding", link_index - 1)
+            enc_started = time.monotonic()
             prepared = await prepare_discord_attachments(
                 folder_path=folder_path,
                 files_meta=files_meta,
                 max_file_size_bytes=filesize_limit,
-                config=self.config,
+                config=cfg,
                 temp_job_dir=temp_job_dir,
                 encode_coordinator=self._encode_coordinator,
             )
+            encode_ms = int((time.monotonic() - enc_started) * 1000)
 
             has_skipped_large = any(att.skipped_too_large for att in prepared)
             batches = _group_attachments_into_batches(prepared, filesize_limit)
@@ -691,6 +823,7 @@ class XMediaBot(discord.Client):
                 has_skipped_large_media=has_skipped_large,
             )
 
+            self._set_job_stage(job.message_id, "uploading", link_index - 1)
             sent_message_ids: list[int] = []
             first_batch = batches[0] if batches else []
             first_ids = await self._send_batch_message(
@@ -707,12 +840,12 @@ class XMediaBot(discord.Client):
             if sent_message_ids:
                 first_msg_id = sent_message_ids[0]
                 partial = channel.get_partial_message(first_msg_id)
-                if self.config.add_delete_reaction:
+                if cfg.add_delete_reaction:
                     try:
                         await partial.add_reaction(DELETE_EMOJI)
                     except discord.DiscordException as exc:
                         logger.warning("Failed to add %s reaction: %s", DELETE_EMOJI, exc)
-                if self.config.add_like_reaction:
+                if cfg.add_like_reaction:
                     try:
                         await partial.add_reaction(LIKE_EMOJI)
                     except discord.DiscordException as exc:
@@ -747,6 +880,30 @@ class XMediaBot(discord.Client):
             if notices:
                 self._spawn_task(self.apply_deleted_notices(notices))
 
+            if self._telemetry is not None:
+                total_bytes = sum(int(item.get("size_bytes") or 0) for item in files_meta)
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                try:
+                    await asyncio.to_thread(
+                        self._telemetry.record_post_event,
+                        success=True,
+                        guild_id=guild.id if guild else job.guild_id,
+                        channel_id=job.channel_id,
+                        author_id=job.author_id,
+                        author_display_name=display_name,
+                        author_avatar_url=avatar_url,
+                        tweet_id=extracted.tweet_id,
+                        author_handle=extracted.author_handle,
+                        extractor_used=extracted.extractor_used,
+                        cookie_name=extracted.cookie_used,
+                        files_count=len(files_meta),
+                        total_bytes=total_bytes,
+                        encode_ms=encode_ms,
+                        total_ms=total_ms,
+                    )
+                except Exception:
+                    logger.debug("Telemetry record_post_event failed on success.", exc_info=True)
+
             return True
 
         except ExtractionError as exc:
@@ -756,12 +913,52 @@ class XMediaBot(discord.Client):
                     self.storage.delete_post(folder_path.name, reason=None)
                 else:
                     shutil.rmtree(folder_path, ignore_errors=True)
+            if self._telemetry is not None:
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                try:
+                    await asyncio.to_thread(
+                        self._telemetry.record_post_event,
+                        success=False,
+                        guild_id=guild.id if guild else job.guild_id,
+                        channel_id=job.channel_id,
+                        author_id=job.author_id,
+                        author_display_name=display_name,
+                        author_avatar_url=avatar_url,
+                        tweet_id=extracted.tweet_id if extracted else "",
+                        author_handle=extracted.author_handle if extracted else "",
+                        extractor_used=extracted.extractor_used if extracted else "",
+                        cookie_name=extracted.cookie_used if extracted else "",
+                        total_ms=total_ms,
+                        error_message=str(exc),
+                    )
+                except Exception:
+                    logger.debug("Telemetry record_post_event failed on ExtractionError.", exc_info=True)
             return False
 
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed processing URL %s for message %d", url, job.message_id)
             if folder_path is not None and not registered:
                 shutil.rmtree(folder_path, ignore_errors=True)
+            if self._telemetry is not None:
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                try:
+                    await asyncio.to_thread(
+                        self._telemetry.record_post_event,
+                        success=False,
+                        guild_id=guild.id if guild else job.guild_id,
+                        channel_id=job.channel_id,
+                        author_id=job.author_id,
+                        author_display_name=display_name,
+                        author_avatar_url=avatar_url,
+                        tweet_id=extracted.tweet_id if extracted else "",
+                        author_handle=extracted.author_handle if extracted else "",
+                        extractor_used=extracted.extractor_used if extracted else "",
+                        cookie_name=extracted.cookie_used if extracted else "",
+                        total_ms=total_ms,
+                        error_message=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:
+                    logger.debug("Telemetry record_post_event failed on exception.", exc_info=True)
             return False
 
         finally:
@@ -810,10 +1007,24 @@ class XMediaBot(discord.Client):
         if not is_author and not is_moderator:
             return
 
-        channel = await self._resolve_channel(payload.channel_id)
+        await self.retract_post_messages(meta)
+
+        folder_name = meta.get("folder_name")
+        if folder_name and self.config.delete_files_on_retract:
+            self.storage.delete_post(str(folder_name), reason=None)
+            logger.info("Retracted post %s by user %d.", folder_name, payload.user_id)
+
+    async def retract_post_messages(self, meta: dict[str, Any]) -> dict[str, int]:
+        """Deletes all Discord webhook/bot messages associated with an archived post."""
+        discord_info = meta.get("discord") or {}
+        channel_id = discord_info.get("channel_id")
         bot_message_ids: list[int] = [int(mid) for mid in (discord_info.get("bot_message_ids") or [])]
         webhook_id = discord_info.get("webhook_id")
 
+        if not channel_id or not bot_message_ids:
+            return {"deleted_messages": 0, "failed_messages": 0}
+
+        channel = await self._resolve_channel(int(channel_id))
         webhook: discord.Webhook | None = None
         thread: discord.Thread | None = None
         if channel is not None and webhook_id is not None:
@@ -823,6 +1034,9 @@ class XMediaBot(discord.Client):
                     webhook = await self.fetch_webhook(int(webhook_id))
                 except discord.DiscordException:
                     webhook = None
+
+        deleted_count = 0
+        failed_count = 0
 
         for msg_id in bot_message_ids:
             deleted = False
@@ -841,13 +1055,18 @@ class XMediaBot(discord.Client):
             if not deleted and channel is not None:
                 try:
                     await channel.get_partial_message(msg_id).delete()
+                    deleted = True
+                except discord.NotFound:
+                    deleted = True
                 except discord.DiscordException as exc:
                     logger.warning("Could not delete message %d on retract: %s", msg_id, exc)
 
-        folder_name = meta.get("folder_name")
-        if folder_name and self.config.delete_files_on_retract:
-            self.storage.delete_post(str(folder_name), reason=None)
-            logger.info("Retracted post %s by user %d.", folder_name, payload.user_id)
+            if deleted:
+                deleted_count += 1
+            else:
+                failed_count += 1
+
+        return {"deleted_messages": deleted_count, "failed_messages": failed_count}
 
     # ------------------------------------------------------------------
     # FIFO cleanup message editing (`deleted from bot server: <t:...:f>`)

@@ -1,0 +1,529 @@
+{
+  "nav": {
+    "dashboard": "Обзор",
+    "cookies": "Cookies",
+    "queue": "Очередь и Архив",
+    "monitoring": "Мониторинг",
+    "users": "Пользователи",
+    "settings": "Настройки",
+    "logs": "Логи и Аудит"
+  },
+  "topbar": {
+    "restart": "↻ Перезапуск",
+    "cookiesTitle": "Активные cookies / всего",
+    "queueTitle": "Ожидают в очереди (активных)",
+    "diskTitle": "Свободно на диске"
+  },
+  "sidebar": {
+    "version": "Версия",
+    "uptime": "Аптайм"
+  },
+  "status": {
+    "loading": "Загрузка…",
+    "online": "В сети",
+    "connecting": "Подключение…",
+    "offline": "Оффлайн",
+    "notConfigured": "Токен не задан",
+    "unknown": "—"
+  },
+  "modes": {
+    "RUNNING": "В работе",
+    "PAUSED_QUEUE": "Пауза очереди",
+    "PAUSED_IGNORE": "Игнорирование",
+    "STOPPED": "Стоп",
+    "desc": {
+      "RUNNING": "Штатный режим: бот принимает ссылки и сразу обрабатывает очередь.",
+      "PAUSED_QUEUE": "Бот онлайн (Idle): ставит ⏳ и складывает ссылки в queue.json без обработки.",
+      "PAUSED_IGNORE": "Бот онлайн (DND): отвечает отправителю с пингом о паузе и удаляет ответ через 10 сек.",
+      "STOPPED": "Бот отключён от Discord. Веб-галерея и админ-панель продолжают работать."
+    }
+  },
+  "banners": {
+    "restartTitle": "Требуется перезапуск службы:",
+    "restartNow": "Перезапустить сейчас",
+    "botErrorTitle": "Ошибка Discord-бота:"
+  },
+  "dashboard": {
+    "title": "Обзор состояния",
+    "subtitle": "Оперативный статус Discord-бота, пула cookies, очереди и хранилища.",
+    "refresh": "↻ Обновить",
+    "botCard": "Discord-бот",
+    "cookiesCard": "Пул Cookies",
+    "queueCard": "Очередь задач",
+    "diskCard": "Хранилище и FIFO",
+    "modeCard": "Режим работы бота",
+    "account": "Аккаунт",
+    "mode": "Режим",
+    "guilds": "Серверов",
+    "latency": "Пинг Gateway",
+    "botUptime": "Аптайм бота",
+    "tokenState": "Токен Discord",
+    "tokenOk": "Настроен",
+    "tokenMissing": "Отсутствует",
+    "active": "Активных",
+    "cooldown": "На cooldown",
+    "expired": "Истекших (EXPIRED)",
+    "skipped": "Пропущено",
+    "runningNow": "Выполняется сейчас",
+    "pendingQueue": "Ожидает в queue.json",
+    "freeSpace": "Свободно",
+    "postsStored": "Постов в архиве",
+    "postsSize": "Занято архивом",
+    "fifoReserve": "Запас до FIFO",
+    "fifoThreshold": "Порог очистки",
+    "configureTokenBtn": "Настроить токен →",
+    "systemMiniCard": "Нагрузка контейнера",
+    "recentErrorsCard": "Последние предупреждения и ошибки",
+    "noRecentErrors": "Предупреждений и ошибок за текущую сессию не зафиксировано."
+  },
+  "placeholders": {
+    "stageTag": "Запланировано: Этап {stage}",
+    "cookiesDesc": "Управление файлами config/cookies/*.txt, просмотр статусов и таймеров cooldown, интерактивный тестер и смена DISCORD_TOKEN.",
+    "queueDesc": "Просмотр активных задач, редактирование queue.json и галерея сохранённых постов с WebP-миниатюрами и удалением.",
+    "monitoringDesc": "Графики нагрузки контейнера (CPU, RAM, VmRSS, Диск) и статистика обработки медиа за 1ч / 6ч / 24ч / 7д.",
+    "usersDesc": "Список Discord-пользователей, их потребление трафика и места, а также заготовка под приоритеты очереди.",
+    "settingsDesc": "Редактирование параметров .env (кодеки, лимиты, поведение Discord, тексты уведомлений) с hot-reload и перезапись токена.",
+    "logsDesc": "Живой стрим логов бота (SSE) с фильтрами по уровню и журнал аудита действий администратора."
+  },
+  "modals": {
+    "confirm": "Подтвердить",
+    "cancel": "Отмена",
+    "modeTitle": "Переключить режим бота?",
+    "modeIgnoreBody": "Бот перестанет принимать ссылки в очередь и будет отвечать отправителям уведомлением о паузе (с автоудалением через 10 сек).\n\nПеревести бота в режим «Игнорирование»?",
+    "modeStopBody": "Discord-клиент будет полностью отключён от сети. Незавершённые задачи останутся в queue.json, веб-галерея и админка продолжат работать.\n\nОстановить бота?",
+    "restartTitle": "Перезапустить службу?",
+    "restartBody": "Текущие соединения бота и веб-сервера будут мягко закрыты, после чего systemd автоматически поднимет службу через ~5 секунд."
+  },
+  "toasts": {
+    "modeChanged": "Режим бота изменён: {mode}",
+    "restarting": "Перезапуск службы инициирован. Ожидание возврата сервера…",
+    "reconnected": "Служба успешно перезапущена и снова доступна.",
+    "networkError": "Нет связи с админ-сервером."
+  },
+  "errors": {
+    "UNTRUSTED_PROXY": "Доступ запрещён: запрос пришёл не через доверенный прокси.",
+    "AUTH_HEADER_MISSING": "Отсутствует заголовок авторизации от прокси (Authelia).",
+    "USER_NOT_ALLOWED": "Ваш пользователь не входит в список разрешённых администраторов.",
+    "CSRF_HEADER_MISSING": "Ошибка CSRF-защиты: отсутствует служебный заголовок.",
+    "CSRF_ORIGIN_MISSING": "Ошибка CSRF-защиты: отсутствует Origin/Referer.",
+    "CSRF_ORIGIN_MISMATCH": "Ошибка CSRF-защиты: несовпадение домена источника.",
+    "INVALID_BOT_MODE": "Передан некорректный режим работы бота.",
+    "DISCORD_TOKEN_MISSING": "Невозможно запустить бота: DISCORD_TOKEN не задан в .env.",
+    "UNKNOWN_ERROR": "Неизвестная ошибка сервера.",
+    "INVALID_COOKIE_FILENAME": "Некорректное имя cookie-файла (допустимы латиница, цифры, ., _, - и расширение .txt).",
+    "COOKIE_EMPTY": "Содержимое cookie-файла не может быть пустым.",
+    "COOKIE_TOO_LARGE": "Размер cookie-файла превышает лимит 512 КБ.",
+    "INVALID_COOKIE_FORMAT": "Файл не содержит валидных строк формата Netscape (7 колонок через табуляцию).",
+    "COOKIE_ALREADY_EXISTS": "Файл с таким именем уже существует. Включите галочку перезаписи.",
+    "COOKIE_NOT_FOUND": "Указанный cookie-файл не найден.",
+    "COOKIE_WRITE_FAILED": "Ошибка записи cookie-файла на диск (проверьте права пользователя xbot).",
+    "COOKIE_DELETE_FAILED": "Ошибка удаления cookie-файла с диска.",
+    "TEST_URL_REQUIRED": "Укажите ссылку на пост X для проверки.",
+    "INVALID_TEST_URL": "Ссылка должна вести на пост X/Twitter (например: https://x.com/user/status/123).",
+    "DISCORD_TOKEN_MALFORMED": "Токен пуст, содержит пробелы или слишком короткий.",
+    "DISCORD_TOKEN_INVALID": "Discord отклонил токен (HTTP 401). Старый токен в .env не изменён.",
+    "DISCORD_USER_TOKEN_REJECTED": "Указанный токен не принадлежит боту Discord.",
+    "DISCORD_API_RATE_LIMITED": "Discord API временно ограничил запросы (HTTP 429). Попробуйте чуть позже.",
+    "DISCORD_API_UNREACHABLE": "Не удалось связаться с Discord API через текущий прокси/сеть. Токен не изменён.",
+    "EMPTY_CONFIG_UPDATE": "Не передано ни одного параметра для обновления.",
+    "UNKNOWN_CONFIG_KEY": "Передан неизвестный параметр конфигурации.",
+    "SECRET_KEY_FORBIDDEN": "Секретные ключи нельзя менять через обычную форму настроек.",
+    "INVALID_CONFIG_VALUE": "Некорректное значение параметра конфигурации.",
+    "JOB_ALREADY_ACTIVE": "Эта задача уже выполняется и не может быть удалена из очереди.",
+    "QUEUE_JOB_NOT_FOUND": "Задача в очереди queue.json не найдена.",
+    "INVALID_POST_FOLDER": "Некорректное имя папки поста.",
+    "INVALID_DELETE_MODE": "Недопустимый режим удаления поста.",
+    "POST_ACTIVE_IN_USE": "Пост сейчас обрабатывается и временно защищён от удаления.",
+    "POST_NOT_FOUND": "Указанный пост не найден в архиве.",
+    "POST_THUMB_NOT_FOUND": "Миниатюра для поста не найдена.",
+    "TELEMETRY_UNAVAILABLE": "Служба телеметрии не инициализирована.",
+    "LOGS_UNAVAILABLE": "Буфер логов не инициализирован.",
+    "INVALID_GUILD_ID": "Некорректный идентификатор сервера (guild_id)."
+  },
+  "common": {
+    "yes": "Да",
+    "no": "Нет"
+  },
+  "cookies": {
+    "title": "Управление Cookies",
+    "subtitle": "Пул аккаунтов X (config/cookies/*.txt), статусы ротации и проверка без скачивания медиа.",
+    "addBtn": "+ Добавить cookies",
+    "hideAddBtn": "Скрыть форму",
+    "addCardTitle": "Добавить или заменить cookie-файл",
+    "tabUpload": "Загрузить файл",
+    "tabPaste": "Вставить текст",
+    "dropzoneTitle": "Перетащите Netscape .txt файл сюда",
+    "dropzoneHint": "Содержимое читается локально в браузере и валидируется до сохранения (до 512 КБ).",
+    "chooseFile": "Выбрать .txt файл",
+    "fileLoaded": "Загружен файл {name} ({size})",
+    "filenameLabel": "Имя файла в config/cookies/",
+    "filenameHint": "Латиница, цифры, точка, дефис или подчёркивание, окончание .txt (например: 1.txt).",
+    "contentLabel": "Содержимое Netscape cookies",
+    "contentHint": "Формат Netscape HTTP Cookie File (7 колонок через табуляцию). Секреты не отдаются обратно по API.",
+    "overwriteLabel": "Перезаписать, если файл с таким именем уже существует",
+    "saveBtn": "Сохранить в пул",
+    "saving": "Сохранение…",
+    "poolTitle": "Файлы в пуле",
+    "colFile": "Файл",
+    "colStatus": "Статус",
+    "colNetscape": "Метаданные Netscape",
+    "colStats": "Статистика сессии",
+    "colActions": "Действия",
+    "emptyPool": "В пуле пока нет валидных cookie-файлов. Добавьте хотя бы один .txt файл.",
+    "skippedTitle": "Пропущенные файлы в директории",
+    "expiresLabel": "Истекает",
+    "countLabel": "X: {x} / всего: {total}",
+    "lastUsed": "Использован",
+    "neverUsed": "Ещё не использовался",
+    "btnTest": "Тест",
+    "btnReset": "Сброс",
+    "btnDelete": "Удалить",
+    "status": {
+      "ACTIVE": "ACTIVE",
+      "COOLDOWN": "COOLDOWN",
+      "EXPIRED": "EXPIRED"
+    },
+    "warnings": {
+      "NO_X_DOMAIN_COOKIES": "Не найдено cookies для доменов x.com / twitter.com",
+      "MISSING_AUTH_TOKEN": "Отсутствует ключ auth_token",
+      "MISSING_CT0": "Отсутствует ключ ct0",
+      "AUTH_COOKIE_DATE_EXPIRED": "Срок действия auth_token или ct0 истёк по дате",
+      "COOKIE_FILE_TOO_LARGE": "Файл превышает 512 КБ",
+      "UNREADABLE_FILE": "Файл не читается"
+    },
+    "warningPrefix": "Предупреждение",
+    "savedToast": "Файл {name} сохранён и активирован в пуле.",
+    "resetToast": "Статус {name} сброшен в ACTIVE.",
+    "deletedToast": "Файл {name} удалён из пула.",
+    "deleteModalTitle": "Удалить cookie-файл?",
+    "deleteModalBody": "Файл {name} будет безвозвратно удалён с диска и немедленно исключён из ротации.",
+    "testerTitle": "Интерактивный тестер cookie",
+    "testerHint": "Выполняет одиночный probe (gallery-dl -j) строго с выбранным файлом в обход Round-Robin, ничего не скачивая на диск.",
+    "testerFileLabel": "Проверяемый файл",
+    "testerUrlLabel": "Ссылка на пост X",
+    "noFilesOption": "Нет доступных файлов",
+    "testerApplyLabel": "Применить результат теста к статусу файла в пуле",
+    "testerSaveDefaultLabel": "Сохранить этот URL по умолчанию (COOKIE_TEST_URL)",
+    "runTestBtn": "Запустить тест",
+    "testing": "Проверка…",
+    "testAuthor": "Автор поста",
+    "testMedia": "Найдено медиа",
+    "testRetryAfter": "Ожидание 429",
+    "testLatency": "Время ответа",
+    "testApplied": "Применено к пулу",
+    "testStatuses": {
+      "ok": "Успех (OK)",
+      "rate_limit": "Rate Limit (429)",
+      "auth_expired": "Протух / 401",
+      "forbidden": "Доступ запрещён (403)",
+      "not_found_or_empty": "Пост пуст / не найден",
+      "timeout": "Таймаут (30с)",
+      "error": "Ошибка"
+    }
+  },
+  "settings": {
+    "subtitle": "Управление секретным токеном Discord-бота и параметрами конфигурации.",
+    "tokenCardTitle": "Токен Discord-бота (Write-Only)",
+    "tokenCardHint": "Перед записью в .env выполняется pre-flight проверка через Discord API (/users/@me). Текущий токен никогда не возвращается в открытом виде.",
+    "currentMask": "Текущая маска токена",
+    "newTokenLabel": "Новый DISCORD_TOKEN",
+    "newTokenPlaceholder": "Вставьте новый токен из Discord Developer Portal",
+    "newTokenHint": "При ошибке 401 или недоступности Discord API старый токен в .env останется нетронутым.",
+    "autoReconnectLabel": "Сразу переподключить бота с новым токеном (без перезапуска веб-сервера)",
+    "verifyAndSaveBtn": "Проверить и сохранить",
+    "verifying": "Проверка в Discord API…",
+    "show": "Показать",
+    "hide": "Скрыть",
+    "tokenModalTitle": "Перезаписать DISCORD_TOKEN?",
+    "tokenModalBody": "Новый токен сначала будет проверен через Discord API. При успехе .env будет обновлён и Discord-клиент переподключится.",
+    "tokenSavedTitle": "Токен проверен и сохранён",
+    "tokenVerifiedAs": "Подтверждён бот: {bot}",
+    "tokenReconnected": "Бот переподключён",
+    "tokenFailedTitle": "Токен не сохранён",
+    "tokenSavedToast": "DISCORD_TOKEN успешно проверен и обновлён.",
+    "generalPlaceholderTitle": "Общие настройки бота (.env)",
+    "hotReloadBadge": "Применяется сразу",
+    "restartBadge": "Нужен рестарт",
+    "modifiedBadge": "Изменено",
+    "unsavedCount": "Несохранённых изменений: {count}",
+    "noUnsavedChanges": "Все параметры синхронизированы с .env",
+    "resetFormBtn": "Сбросить",
+    "saveChangesBtn": "Сохранить изменения",
+    "savedToast": "Настройки сохранены ({count} изм.).",
+    "groups": {
+      "media": "Кодеки, сжатие и веб-галерея",
+      "mediaDesc": "Параметры перекодирования тяжёлых видео, WebP-превью и режим галереи по умолчанию.",
+      "resources": "Лимиты ресурсов и параллелизм",
+      "resourcesDesc": "Защита контейнера от переполнения диска (FIFO), OOM Killer и пиковой нагрузки CPU.",
+      "behavior": "Поведение в Discord и Cookies",
+      "behaviorDesc": "Фильтрация комментариев, реакции, пауза, публичная ссылка и политика пула cookies.",
+      "network": "Сеть, безопасность админки и пути",
+      "networkDesc": "Изменения в этом блоке записываются в .env и вступают в силу после перезапуска службы."
+    },
+    "fields": {
+      "VIDEO_CODEC": {
+        "label": "Видеокодек сжатия",
+        "hint": "Современный кодек для тяжёлых видео (libsvtav1 / libvpx-vp9 / libx265)."
+      },
+      "VIDEO_PRESET": {
+        "label": "Пресет скорости/качества",
+        "hint": "Допустимые значения автоматически подстраиваются под выбранный кодек."
+      },
+      "PREVIEW_QUALITY": {
+        "label": "Качество WebP-превью (1–100)",
+        "hint": "Баланс веса и чёткости превью в галерее и админке."
+      },
+      "DEFAULT_VIEW_MODE": {
+        "label": "Режим галереи по умолчанию",
+        "hint": "Режим отображения при открытии ссылки на пост."
+      },
+      "MIN_FREE_SPACE_GB": {
+        "label": "Мин. свободное место (ГБ)",
+        "hint": "Порог свободного места, ниже которого FIFO удаляет самые старые посты."
+      },
+      "MIN_FREE_RAM_MB": {
+        "label": "Мин. свободная RAM (МБ)",
+        "hint": "Запас памяти, ожидаемый перед запуском конкурирующего кодирования ffmpeg."
+      },
+      "MAX_CONCURRENT_JOBS": {
+        "label": "Макс. параллельных задач",
+        "hint": "Количество одновременно обрабатываемых каналов/постов (применяется на лету)."
+      },
+      "MAX_CONCURRENT_ENCODES": {
+        "label": "Макс. параллельных ffmpeg",
+        "hint": "Ограничение одновременных тяжёлых кодирований видео/GIF."
+      },
+      "PUBLIC_BASE_URL": {
+        "label": "Публичный URL галереи",
+        "hint": "Базовый HTTPS-адрес без слеша на конце (используется в ссылках Discord)."
+      },
+      "MAX_COMMENT_LENGTH": {
+        "label": "Макс. длина комментария",
+        "hint": "Сообщения с текстом (без учёта ссылок) длиннее этого лимита игнорируются."
+      },
+      "COOKIE_COOLDOWN_SEC": {
+        "label": "Базовый cooldown cookie (сек)",
+        "hint": "Длительность паузы аккаунта при HTTP 429, если X не вернул точное время."
+      },
+      "COOKIE_TEST_URL": {
+        "label": "Дефолтный URL для теста cookie",
+        "hint": "Предзаполняется в тестере на вкладке Cookies."
+      },
+      "BOT_IGNORE_NOTICE_TEXT": {
+        "label": "Текст ответа в режиме «Игнорирование»",
+        "hint": "Отправляется с пингом отправителя и удаляется через 10 секунд."
+      },
+      "ALLOW_ANONYMOUS_FALLBACK": {
+        "label": "Анонимный откат без cookies",
+        "hint": "Разрешить попытку запроса без авторизации, если валидных cookies нет."
+      },
+      "DELETE_ORIGINAL_MESSAGE": {
+        "label": "Удалять исходное сообщение",
+        "hint": "Удалять сообщение пользователя после успешной публикации вебхуком."
+      },
+      "ADD_DELETE_REACTION": {
+        "label": "Добавлять реакцию ❌",
+        "hint": "Позволяет автору и модераторам отозвать пост реакцией."
+      },
+      "ADD_LIKE_REACTION": {
+        "label": "Добавлять реакцию 🩶",
+        "hint": "Автоматическая реакция быстрого лайка под опубликованным постом."
+      },
+      "DELETE_FILES_ON_RETRACT": {
+        "label": "Удалять файлы при отзыве ❌",
+        "hint": "Очищать папку поста с диска, если автор удалил его через реакцию."
+      },
+      "PROXY_URL": {
+        "label": "Исходящий прокси (SOCKS5 / HTTP)",
+        "hint": "Например socks5://127.0.0.1:1080 (оставьте пустым для прямого доступа)."
+      },
+      "WEB_HOST": {
+        "label": "Хост публичной галереи",
+        "hint": "Интерфейс прослушивания публичного сервера."
+      },
+      "WEB_PORT": {
+        "label": "Порт публичной галереи",
+        "hint": "Внутренний порт FastAPI публичной галереи."
+      },
+      "ADMIN_HOST": {
+        "label": "Хост админ-панели",
+        "hint": "Интерфейс прослушивания изолированного админ-сервера."
+      },
+      "ADMIN_PORT": {
+        "label": "Порт админ-панели",
+        "hint": "Внутренний порт админки (пробрасывается через NPM + Authelia)."
+      },
+      "ADMIN_TRUSTED_PROXIES": {
+        "label": "Доверенные IP прокси (через запятую)",
+        "hint": "IP или CIDR Nginx Proxy Manager (например: 192.168.50.2, 127.0.0.1)."
+      },
+      "ADMIN_AUTH_HEADER": {
+        "label": "Заголовок пользователя от прокси",
+        "hint": "Обычно Remote-User (передаётся из Authelia/NPM)."
+      },
+      "ADMIN_ALLOWED_USERS": {
+        "label": "Разрешённые логины админов",
+        "hint": "Через запятую; пусто — доступ всем, кто прошёл Authelia."
+      },
+      "DATA_DIR": {
+        "label": "Папка архива постов",
+        "hint": "Путь хранения медиа, meta.json, index.json и queue.json."
+      },
+      "TEMP_DIR": {
+        "label": "Временная папка сжатия",
+        "hint": "Держите на диске и ВНЕ DATA_DIR (не используйте tmpfs)."
+      },
+      "COOKIES_DIR": {
+        "label": "Папка пула cookies",
+        "hint": "Директория с Netscape-файлами *.txt."
+      }
+    }
+  },
+  "queue": {
+    "subtitle": "Мониторинг выполняющихся задач, управление очередью queue.json и просмотр архива постов.",
+    "tabQueue": "Очередь",
+    "tabArchive": "Архив постов",
+    "activeTitle": "Выполняются прямо сейчас",
+    "pendingTitle": "Ожидают в queue.json",
+    "noActiveJobs": "Сейчас нет активных задач обработки.",
+    "noPendingJobs": "Очередь ожидания пуста.",
+    "colAuthor": "Отправитель",
+    "colLinks": "Ссылки и комментарий",
+    "colProgress": "Прогресс",
+    "colQueuedAt": "В очереди с",
+    "elapsed": "Выполняется",
+    "moreLinks": "+ ещё {count} ссыл.",
+    "btnCancelJob": "Убрать",
+    "btnClearQueue": "Очистить очередь",
+    "cancelJobTitle": "Убрать задачу из очереди?",
+    "cancelJobBody": "Задача для сообщения {id} будет удалена из queue.json и не будет обработана.",
+    "clearQueueTitle": "Очистить всю очередь ожидания?",
+    "clearQueueBody": "Все ожидающие задачи в queue.json будут удалены. Уже выполняющиеся задачи завершатся штатно.",
+    "jobRemovedToast": "Задача {id} удалена из очереди.",
+    "queueClearedToast": "Очередь очищена (удалено задач: {count}).",
+    "stages": {
+      "starting": "Запуск",
+      "extracting": "Скачивание X",
+      "probing": "Анализ / WebP",
+      "encoding": "Сжатие ffmpeg",
+      "uploading": "Отправка в Discord"
+    }
+  },
+  "archive": {
+    "searchPlaceholder": "Поиск по автору, @handle, тексту, токену…",
+    "sort": {
+      "newest": "Сначала новые",
+      "oldest": "Сначала старые",
+      "largest": "Сначала тяжёлые",
+      "fifo": "Очередь FIFO (на удаление)"
+    },
+    "showingCount": "Показано {shown} из {filtered} (всего {all})",
+    "empty": "Посты по заданным критериям не найдены.",
+    "fifoTooltip": "Позиция поста в очереди FIFO-очистки диска",
+    "sentBy": "Отправил",
+    "btnGallery": "Галерея",
+    "prevPage": "Назад",
+    "nextPage": "Вперёд",
+    "pageOf": "Страница {page} из {total}",
+    "deleteModalTitle": "Выберите способ удаления поста",
+    "deleteModalTarget": "Пост: {target} ({size})",
+    "deleteDiskTitle": "Только с диска (пометить в Discord)",
+    "deleteDiskDesc": "Удаляет медиафайлы с сервера и дописывает к сообщению в Discord метку «deleted from bot server», как при FIFO-очистке.",
+    "deleteFullTitle": "Полный отзыв (диск + Discord)",
+    "deleteFullDesc": "Удаляет медиафайлы с сервера и полностью удаляет сообщения вебхука из чата Discord (аналог реакции ❌).",
+    "deleteFullNoMsgDesc": "Удаляет папку с диска (привязанных сообщений Discord не найдено).",
+    "deletedDiskToast": "Файлы поста {folder} удалены с диска.",
+    "deletedFullToast": "Пост {folder} полностью отозван.",
+    "botOfflineRetractWarn": "Файлы удалены с диска, но бот сейчас оффлайн — сообщения в Discord удалить не удалось."
+  },
+  "monitoring": {
+    "title": "Мониторинг и статистика",
+    "subtitle": "Метрики контейнера (/proc, SQLite WAL) и статистика обработки медиафайлов.",
+    "ranges": {
+      "1h": "1 час",
+      "6h": "6 часов",
+      "24h": "24 часа",
+      "7d": "7 дней"
+    },
+    "windows": {
+      "24h": "24 часа",
+      "7d": "7 дней",
+      "all": "Всё время"
+    },
+    "liveCpu": "CPU контейнера",
+    "botProcCpu": "Процесс бота",
+    "liveRam": "Занято RAM",
+    "liveDisk": "Свободно на диске",
+    "liveActivity": "Активные / Очередь",
+    "chartCpu": "Загрузка CPU (%)",
+    "chartRam": "Оперативная память и VmRSS",
+    "chartDisk": "Диск и объём архива",
+    "chartQueue": "Очередь и кодирование ffmpeg",
+    "legendContainer": "Контейнер",
+    "legendBotProc": "Процесс бота",
+    "legendRamUsed": "Занято RAM",
+    "legendDiskFree": "Свободно",
+    "legendArchiveSize": "Архив постов",
+    "legendPending": "Очередь",
+    "legendActiveJobs": "Активные задачи",
+    "noChartPoints": "Точки метрик собираются каждые 30 секунд — обновите чуть позже.",
+    "botStatsTitle": "Статистика обработки постов",
+    "processedPosts": "Успешных постов",
+    "failedCount": "Ошибок",
+    "downloadedTraffic": "Скачано трафика",
+    "filesCount": "Файлов",
+    "extractorsRatio": "gallery-dl / yt-dlp",
+    "avgProcessTime": "Среднее время поста",
+    "avgProcessHint": "От старта скачивания до публикации",
+    "cookieDistTitle": "Распределение нагрузки по cookies (7 дней)",
+    "noCookieStats": "Пока нет статистики по использованию cookie-файлов."
+  },
+  "users": {
+    "title": "Пользователи (клиенты)",
+    "subtitle": "Накопительная статистика Discord-отправителей (переживает FIFO-очистку диска) и задел под приоритеты.",
+    "totalUsers": "Уникальных пользователей",
+    "totalPosts": "Всего постов",
+    "totalTraffic": "Суммарный трафик",
+    "searchPlaceholder": "Поиск по никнейму или Discord ID…",
+    "allGuilds": "Все серверы (Guilds)",
+    "sort": {
+      "bytes": "По объёму трафика",
+      "posts": "По числу постов",
+      "recent": "По последней активности"
+    },
+    "colUser": "Пользователь",
+    "colPosts": "Постов",
+    "colTotalUsage": "Всего потреблено",
+    "colOnDisk": "Сейчас на диске",
+    "colLastActive": "Активность",
+    "colPriority": "Приоритет",
+    "onDiskPosts": "Постов в архиве: {count}",
+    "firstSeen": "Первый пост",
+    "priorityLow": "Мин.",
+    "priorityDefault": "По умолчанию",
+    "priorityHigh": "Приоритет",
+    "priorityTooltip": "Задел Phase 2: управление приоритетами очереди (0 — мин, 1 — по умолчанию, 2 — высокий)",
+    "empty": "Пока нет записей о пользователях — статистика начнёт копиться после обработки постов."
+  },
+  "logs": {
+    "subtitle": "Потоковый просмотр логов бота (SSE) и журнал административных действий.",
+    "tabLive": "Живые логи",
+    "tabAudit": "Журнал аудита",
+    "modulePlaceholder": "Модуль (app.bot…)",
+    "searchPlaceholder": "Поиск по тексту логов…",
+    "sseConnected": "SSE: Подключено",
+    "sseReconnecting": "SSE: Переподключение…",
+    "pauseScroll": "Пауза скролла",
+    "resumeScroll": "Автоскролл",
+    "clearBtn": "Очистить экран",
+    "empty": "Нет записей лога, подходящих под выбранные фильтры.",
+    "auditSearchPlaceholder": "Поиск по админу, цели, деталям…",
+    "allActions": "Все действия",
+    "colTime": "Время",
+    "colAdmin": "Администратор",
+    "colAction": "Действие",
+    "colTarget": "Объект",
+    "colDetails": "Детали",
+    "auditEmpty": "Журнал аудита пока пуст."
+  }
+}

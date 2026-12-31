@@ -8,7 +8,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -18,9 +18,34 @@ from fastapi.templating import Jinja2Templates
 from app.config import Config
 from app.storage import StorageManager, StorageQueueStatus
 
+if TYPE_CHECKING:
+    from app.config_manager import ConfigManager
+
 logger = logging.getLogger(__name__)
 
 URL_LINKIFY_REGEX = re.compile(r"(https?://[^\s<>&\"']+)", re.IGNORECASE)
+
+PUBLIC_META_FIELDS: tuple[str, ...] = (
+    "author_name",
+    "author_handle",
+    "original_url",
+    "tweet_id",
+    "post_text",
+    "quoted_media",
+    "quoted_author_name",
+    "quoted_author_handle",
+    "quoted_url",
+    "stats",
+    "stats_fetched_at_ts",
+    "created_at",
+    "created_at_ts",
+    "user_comment",
+)
+
+
+def _sanitize_public_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    """Strips internal Discord/server metadata (guild/channel/author/webhook IDs, folder_name)."""
+    return {key: meta[key] for key in PUBLIC_META_FIELDS if key in meta}
 
 
 def format_bytes(size: int) -> str:
@@ -128,9 +153,11 @@ def _stream_zip_files(files: list[tuple[str, Path]], chunk_size: int = 256 * 102
 
 
 def _serialize_storage_status(status: StorageQueueStatus | None) -> dict[str, Any] | None:
+    """Serializes disk & FIFO metrics for public gallery without exposing internal folder_name."""
     if status is None:
         return None
     data = status.to_dict()
+    data.pop("folder_name", None)
     data.update({
         "older_posts_human": format_bytes(status.older_posts_bytes),
         "current_post_human": format_bytes(status.current_post_bytes),
@@ -186,8 +213,16 @@ def _build_og_metadata(
     }
 
 
-def create_web_app(config: Config, storage: StorageManager) -> FastAPI:
+def create_web_app(
+    config: Config,
+    storage: StorageManager,
+    *,
+    config_manager: ConfigManager | None = None,
+) -> FastAPI:
     app = FastAPI(title="x-discord-media-bot", docs_url=None, redoc_url=None)
+
+    def _cfg() -> Config:
+        return config_manager.current if config_manager is not None else config
 
     static_dir = config.web_dir / "static"
     templates_dir = config.web_dir / "templates"
@@ -217,6 +252,7 @@ def create_web_app(config: Config, storage: StorageManager) -> FastAPI:
 
     @app.get("/{username}/{token}", response_class=HTMLResponse)
     async def gallery_page(request: Request, username: str, token: str) -> HTMLResponse:
+        cfg = _cfg()
         meta = storage.get_post_by_route(username, token)
         if not meta:
             return templates.TemplateResponse(
@@ -229,6 +265,7 @@ def create_web_app(config: Config, storage: StorageManager) -> FastAPI:
         folder_name = str(meta["folder_name"])
         raw_status = storage.get_post_storage_status(folder_name)
         storage_status = _serialize_storage_status(raw_status)
+        public_meta = _sanitize_public_meta(meta)
 
         media_prefix = f"/{username}/{token}/media"
         enriched_files: list[dict[str, Any]] = []
@@ -246,24 +283,24 @@ def create_web_app(config: Config, storage: StorageManager) -> FastAPI:
             entry["size_human"] = format_bytes(int(entry.get("size_bytes") or 0))
             enriched_files.append(entry)
 
-        og = _build_og_metadata(meta, config.public_base_url, username, token)
+        og = _build_og_metadata(meta, cfg.public_base_url, username, token)
 
-        created_ts = meta.get("created_at_ts")
-        if not created_ts and meta.get("created_at"):
+        created_ts = public_meta.get("created_at_ts")
+        if not created_ts and public_meta.get("created_at"):
             try:
-                created_ts = int(datetime.fromisoformat(str(meta["created_at"])).timestamp())
+                created_ts = int(datetime.fromisoformat(str(public_meta["created_at"])).timestamp())
             except ValueError:
                 created_ts = None
 
         context: dict[str, Any] = {
-            "meta": meta,
+            "meta": public_meta,
             "username": username,
             "token": token,
             "files": enriched_files,
-            "default_view_mode": config.default_view_mode,
-            "post_text_html": linkify_post_text(str(meta.get("post_text") or "")),
-            "stats": meta.get("stats") or {},
-            "stats_fetched_at_ts": meta.get("stats_fetched_at_ts"),
+            "default_view_mode": cfg.default_view_mode,
+            "post_text_html": linkify_post_text(str(public_meta.get("post_text") or "")),
+            "stats": public_meta.get("stats") or {},
+            "stats_fetched_at_ts": public_meta.get("stats_fetched_at_ts"),
             "created_at_ts": created_ts,
             "storage_status": storage_status,
             "download_all_url": f"/{username}/{token}/download-all",

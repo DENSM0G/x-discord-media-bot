@@ -1,0 +1,529 @@
+{
+  "nav": {
+    "dashboard": "Dashboard",
+    "cookies": "Cookies",
+    "queue": "Queue & Archive",
+    "monitoring": "Monitoring",
+    "users": "Users",
+    "settings": "Settings",
+    "logs": "Logs & Audit"
+  },
+  "topbar": {
+    "restart": "↻ Restart",
+    "cookiesTitle": "Active cookies / total",
+    "queueTitle": "Pending in queue (active)",
+    "diskTitle": "Free disk space"
+  },
+  "sidebar": {
+    "version": "Version",
+    "uptime": "Uptime"
+  },
+  "status": {
+    "loading": "Loading…",
+    "online": "Online",
+    "connecting": "Connecting…",
+    "offline": "Offline",
+    "notConfigured": "Token missing",
+    "unknown": "—"
+  },
+  "modes": {
+    "RUNNING": "Running",
+    "PAUSED_QUEUE": "Pause Queue",
+    "PAUSED_IGNORE": "Ignore",
+    "STOPPED": "Stop",
+    "desc": {
+      "RUNNING": "Normal operation: accepts links and processes the queue immediately.",
+      "PAUSED_QUEUE": "Bot online (Idle): reacts with ⏳ and stores links in queue.json without processing.",
+      "PAUSED_IGNORE": "Bot online (DND): replies to sender with a pause notice and auto-deletes after 10s.",
+      "STOPPED": "Disconnected from Discord. Web gallery and admin panel remain online."
+    }
+  },
+  "banners": {
+    "restartTitle": "Service restart required:",
+    "restartNow": "Restart now",
+    "botErrorTitle": "Discord bot error:"
+  },
+  "dashboard": {
+    "title": "System Overview",
+    "subtitle": "Live status of the Discord bot, cookie pool, processing queue, and storage.",
+    "refresh": "↻ Refresh",
+    "botCard": "Discord Bot",
+    "cookiesCard": "Cookie Pool",
+    "queueCard": "Job Queue",
+    "diskCard": "Storage & FIFO",
+    "modeCard": "Bot Operating Mode",
+    "account": "Account",
+    "mode": "Mode",
+    "guilds": "Servers",
+    "latency": "Gateway Ping",
+    "botUptime": "Bot Uptime",
+    "tokenState": "Discord Token",
+    "tokenOk": "Configured",
+    "tokenMissing": "Missing",
+    "active": "Active",
+    "cooldown": "On cooldown",
+    "expired": "Expired",
+    "skipped": "Skipped",
+    "runningNow": "Running now",
+    "pendingQueue": "Pending in queue.json",
+    "freeSpace": "Free",
+    "postsStored": "Archived posts",
+    "postsSize": "Archive size",
+    "fifoReserve": "FIFO headroom",
+    "fifoThreshold": "Cleanup threshold",
+    "configureTokenBtn": "Configure token →",
+    "systemMiniCard": "Container Load",
+    "recentErrorsCard": "Recent Warnings & Errors",
+    "noRecentErrors": "No warnings or errors recorded during this session."
+  },
+  "placeholders": {
+    "stageTag": "Scheduled: Stage {stage}",
+    "cookiesDesc": "Manage config/cookies/*.txt files, view statuses and cooldown timers, test individual files, and update DISCORD_TOKEN.",
+    "queueDesc": "Inspect active jobs, manage queue.json, and browse archived posts with WebP thumbnails and deletion controls.",
+    "monitoringDesc": "Container load charts (CPU, RAM, VmRSS, Disk) and media processing stats for 1h / 6h / 24h / 7d.",
+    "usersDesc": "List of Discord users, storage/traffic usage statistics, and groundwork for queue priorities.",
+    "settingsDesc": "Edit .env parameters (codecs, limits, Discord behavior, pause notice) with hot-reload and token updates.",
+    "logsDesc": "Live bot log streaming (SSE) with level filters and administrator audit log."
+  },
+  "modals": {
+    "confirm": "Confirm",
+    "cancel": "Cancel",
+    "modeTitle": "Switch bot mode?",
+    "modeIgnoreBody": "The bot will stop queuing links and will reply to senders with a pause notice (auto-deleted after 10s).\n\nSwitch to Ignore mode?",
+    "modeStopBody": "The Discord client will fully disconnect. Unfinished jobs stay in queue.json while the web gallery and admin panel stay online.\n\nStop the bot?",
+    "restartTitle": "Restart service?",
+    "restartBody": "Active bot and web server connections will shut down gracefully, and systemd will restart the service in ~5 seconds."
+  },
+  "toasts": {
+    "modeChanged": "Bot mode changed: {mode}",
+    "restarting": "Service restart initiated. Waiting for server to come back…",
+    "reconnected": "Service restarted and back online.",
+    "networkError": "Cannot reach admin server."
+  },
+  "errors": {
+    "UNTRUSTED_PROXY": "Access denied: request did not arrive via a trusted reverse proxy.",
+    "AUTH_HEADER_MISSING": "Missing authentication header from proxy (Authelia).",
+    "USER_NOT_ALLOWED": "Your user account is not in the allowed administrators list.",
+    "CSRF_HEADER_MISSING": "CSRF check failed: missing required header.",
+    "CSRF_ORIGIN_MISSING": "CSRF check failed: missing Origin/Referer.",
+    "CSRF_ORIGIN_MISMATCH": "CSRF check failed: origin host mismatch.",
+    "INVALID_BOT_MODE": "Invalid bot mode specified.",
+    "DISCORD_TOKEN_MISSING": "Cannot start bot: DISCORD_TOKEN is not configured in .env.",
+    "UNKNOWN_ERROR": "Unexpected server error.",
+    "INVALID_COOKIE_FILENAME": "Invalid cookie filename (only ASCII letters, digits, ., _, - ending in .txt).",
+    "COOKIE_EMPTY": "Cookie file content cannot be empty.",
+    "COOKIE_TOO_LARGE": "Cookie file exceeds the 512 KB size limit.",
+    "INVALID_COOKIE_FORMAT": "No valid Netscape cookie rows found (expected 7 tab-separated columns).",
+    "COOKIE_ALREADY_EXISTS": "A cookie file with this name already exists. Enable overwrite to replace it.",
+    "COOKIE_NOT_FOUND": "The requested cookie file was not found.",
+    "COOKIE_WRITE_FAILED": "Failed to write cookie file to disk (check xbot permissions).",
+    "COOKIE_DELETE_FAILED": "Failed to delete cookie file from disk.",
+    "TEST_URL_REQUIRED": "Please enter an X post URL to test.",
+    "INVALID_TEST_URL": "URL must be a valid X/Twitter status link (e.g. https://x.com/user/status/123).",
+    "DISCORD_TOKEN_MALFORMED": "Token is empty, contains whitespace, or is too short.",
+    "DISCORD_TOKEN_INVALID": "Discord rejected this token (HTTP 401). Existing .env token was not changed.",
+    "DISCORD_USER_TOKEN_REJECTED": "Provided token does not belong to a Discord Bot account.",
+    "DISCORD_API_RATE_LIMITED": "Discord API rate-limited verification (HTTP 429). Try again shortly.",
+    "DISCORD_API_UNREACHABLE": "Could not reach Discord API via configured proxy/network. Token was not changed.",
+    "EMPTY_CONFIG_UPDATE": "No configuration parameters were provided.",
+    "UNKNOWN_CONFIG_KEY": "Unsupported configuration key.",
+    "SECRET_KEY_FORBIDDEN": "Secret keys cannot be updated via the general settings endpoint.",
+    "INVALID_CONFIG_VALUE": "Invalid configuration parameter value.",
+    "JOB_ALREADY_ACTIVE": "This job is already executing and cannot be cancelled from the pending queue.",
+    "QUEUE_JOB_NOT_FOUND": "Queued job was not found in queue.json.",
+    "INVALID_POST_FOLDER": "Invalid post folder name.",
+    "INVALID_DELETE_MODE": "Invalid post delete mode.",
+    "POST_ACTIVE_IN_USE": "Post is currently active in processing and cannot be deleted yet.",
+    "POST_NOT_FOUND": "Post was not found in the archive.",
+    "POST_THUMB_NOT_FOUND": "Post thumbnail not found.",
+    "TELEMETRY_UNAVAILABLE": "Telemetry service is not initialized.",
+    "LOGS_UNAVAILABLE": "Log buffer is not initialized.",
+    "INVALID_GUILD_ID": "Invalid server identifier (guild_id)."
+  },
+  "common": {
+    "yes": "Yes",
+    "no": "No"
+  },
+  "cookies": {
+    "title": "Cookie Pool Management",
+    "subtitle": "Manage X account cookies (config/cookies/*.txt), rotation statuses, and zero-download live probes.",
+    "addBtn": "+ Add cookies",
+    "hideAddBtn": "Hide form",
+    "addCardTitle": "Add or replace cookie file",
+    "tabUpload": "Upload file",
+    "tabPaste": "Paste text",
+    "dropzoneTitle": "Drop a Netscape .txt file here",
+    "dropzoneHint": "File is read locally in your browser and validated before saving (max 512 KB).",
+    "chooseFile": "Choose .txt file",
+    "fileLoaded": "Loaded {name} ({size})",
+    "filenameLabel": "Filename in config/cookies/",
+    "filenameHint": "Letters, digits, dot, dash, or underscore, ending with .txt (e.g. 1.txt).",
+    "contentLabel": "Netscape cookie text",
+    "contentHint": "Standard Netscape HTTP Cookie File (7 tab-separated columns). Secrets are write-only.",
+    "overwriteLabel": "Overwrite if a file with this name already exists",
+    "saveBtn": "Save to pool",
+    "saving": "Saving…",
+    "poolTitle": "Pool files",
+    "colFile": "File",
+    "colStatus": "Status",
+    "colNetscape": "Netscape Metadata",
+    "colStats": "Session Stats",
+    "colActions": "Actions",
+    "emptyPool": "No valid cookie files in pool yet. Upload or paste at least one .txt file.",
+    "skippedTitle": "Skipped files in directory",
+    "expiresLabel": "Expires",
+    "countLabel": "X: {x} / total: {total}",
+    "lastUsed": "Last used",
+    "neverUsed": "Never used yet",
+    "btnTest": "Test",
+    "btnReset": "Reset",
+    "btnDelete": "Delete",
+    "status": {
+      "ACTIVE": "ACTIVE",
+      "COOLDOWN": "COOLDOWN",
+      "EXPIRED": "EXPIRED"
+    },
+    "warnings": {
+      "NO_X_DOMAIN_COOKIES": "No cookies found for x.com / twitter.com domains",
+      "MISSING_AUTH_TOKEN": "Missing auth_token cookie",
+      "MISSING_CT0": "Missing ct0 cookie",
+      "AUTH_COOKIE_DATE_EXPIRED": "auth_token or ct0 expiry timestamp is in the past",
+      "COOKIE_FILE_TOO_LARGE": "File exceeds 512 KB",
+      "UNREADABLE_FILE": "File is not readable"
+    },
+    "warningPrefix": "Warning",
+    "savedToast": "Saved and activated {name} in cookie pool.",
+    "resetToast": "Reset {name} status to ACTIVE.",
+    "deletedToast": "Deleted {name} from cookie pool.",
+    "deleteModalTitle": "Delete cookie file?",
+    "deleteModalBody": "File {name} will be permanently deleted from disk and removed from rotation immediately.",
+    "testerTitle": "Interactive Cookie Tester",
+    "testerHint": "Runs an isolated gallery-dl -j probe using the selected file (bypassing Round-Robin, zero media downloaded).",
+    "testerFileLabel": "Target cookie file",
+    "testerUrlLabel": "X post URL",
+    "noFilesOption": "No files available",
+    "testerApplyLabel": "Apply test result to pool status",
+    "testerSaveDefaultLabel": "Save as default test URL (COOKIE_TEST_URL)",
+    "runTestBtn": "Run test",
+    "testing": "Testing…",
+    "testAuthor": "Post author",
+    "testMedia": "Media found",
+    "testRetryAfter": "429 cooldown",
+    "testLatency": "Response time",
+    "testApplied": "Applied to pool",
+    "testStatuses": {
+      "ok": "Success (OK)",
+      "rate_limit": "Rate Limit (429)",
+      "auth_expired": "Expired / 401",
+      "forbidden": "Forbidden (403)",
+      "not_found_or_empty": "Post empty / not found",
+      "timeout": "Timeout (30s)",
+      "error": "Error"
+    }
+  },
+  "settings": {
+    "subtitle": "Manage the Discord bot token and runtime configuration parameters.",
+    "tokenCardTitle": "Discord Bot Token (Write-Only)",
+    "tokenCardHint": "Runs a pre-flight check against Discord API (/users/@me) before modifying .env. Stored token is never returned in plaintext.",
+    "currentMask": "Current token mask",
+    "newTokenLabel": "New DISCORD_TOKEN",
+    "newTokenPlaceholder": "Paste a new token from Discord Developer Portal",
+    "newTokenHint": "If Discord returns 401 or is unreachable, your existing .env token remains untouched.",
+    "autoReconnectLabel": "Reconnect bot immediately after saving (without restarting web server)",
+    "verifyAndSaveBtn": "Verify & Save",
+    "verifying": "Verifying with Discord API…",
+    "show": "Show",
+    "hide": "Hide",
+    "tokenModalTitle": "Overwrite DISCORD_TOKEN?",
+    "tokenModalBody": "The new token will be verified via Discord API first. On success, .env will be updated and the Discord client will reconnect.",
+    "tokenSavedTitle": "Token verified & saved",
+    "tokenVerifiedAs": "Verified bot: {bot}",
+    "tokenReconnected": "Bot reconnected",
+    "tokenFailedTitle": "Token was not saved",
+    "tokenSavedToast": "DISCORD_TOKEN verified and updated successfully.",
+    "generalPlaceholderTitle": "General Bot Settings (.env)",
+    "hotReloadBadge": "Hot-Reload",
+    "restartBadge": "Restart required",
+    "modifiedBadge": "Modified",
+    "unsavedCount": "Unsaved changes: {count}",
+    "noUnsavedChanges": "All settings match .env",
+    "resetFormBtn": "Reset",
+    "saveChangesBtn": "Save changes",
+    "savedToast": "Settings saved ({count} updated).",
+    "groups": {
+      "media": "Codecs, Compression & Web Gallery",
+      "mediaDesc": "Modern video encoding settings, WebP previews, and default gallery layout.",
+      "resources": "Resource Limits & Concurrency",
+      "resourcesDesc": "Protects the LXC container against disk exhaustion (FIFO), OOM Killer, and CPU overload.",
+      "behavior": "Discord Behavior & Cookies",
+      "behaviorDesc": "Comment filtering, reactions, pause notice text, public URL, and cookie pool policy.",
+      "network": "Network, Admin Security & Paths",
+      "networkDesc": "Saved to .env immediately; requires a service restart to take effect."
+    },
+    "fields": {
+      "VIDEO_CODEC": {
+        "label": "Video codec",
+        "hint": "Modern codec for oversized videos (libsvtav1 / libvpx-vp9 / libx265)."
+      },
+      "VIDEO_PRESET": {
+        "label": "Speed / quality preset",
+        "hint": "Valid options dynamically adapt to the selected video codec."
+      },
+      "PREVIEW_QUALITY": {
+        "label": "WebP preview quality (1–100)",
+        "hint": "Balance between preview file size and visual sharpness."
+      },
+      "DEFAULT_VIEW_MODE": {
+        "label": "Default gallery view mode",
+        "hint": "Initial layout mode when opening an archived post link."
+      },
+      "MIN_FREE_SPACE_GB": {
+        "label": "Min free disk space (GB)",
+        "hint": "FIFO cleanup removes oldest posts when free space drops below this limit."
+      },
+      "MIN_FREE_RAM_MB": {
+        "label": "Min free RAM (MB)",
+        "hint": "RAM threshold checked before starting a competing heavy ffmpeg encode."
+      },
+      "MAX_CONCURRENT_JOBS": {
+        "label": "Max concurrent jobs",
+        "hint": "Maximum parallel channels/posts processed at once (hot-reloaded)."
+      },
+      "MAX_CONCURRENT_ENCODES": {
+        "label": "Max concurrent ffmpeg encodes",
+        "hint": "Limits simultaneous heavy video/GIF encodes."
+      },
+      "PUBLIC_BASE_URL": {
+        "label": "Public gallery base URL",
+        "hint": "Base HTTPS URL without trailing slash used in Discord messages."
+      },
+      "MAX_COMMENT_LENGTH": {
+        "label": "Max comment length",
+        "hint": "Messages with non-URL text longer than this limit are ignored."
+      },
+      "COOKIE_COOLDOWN_SEC": {
+        "label": "Default cookie cooldown (sec)",
+        "hint": "Fallback pause duration after HTTP 429 when no reset time is reported."
+      },
+      "COOKIE_TEST_URL": {
+        "label": "Default cookie test URL",
+        "hint": "Pre-filled in the interactive tester on the Cookies tab."
+      },
+      "BOT_IGNORE_NOTICE_TEXT": {
+        "label": "Ignore mode reply text",
+        "hint": "Sent as a reply mentioning the author, auto-deleted after 10 seconds."
+      },
+      "ALLOW_ANONYMOUS_FALLBACK": {
+        "label": "Allow anonymous fallback",
+        "hint": "Attempt unauthenticated extraction if no valid cookie files exist."
+      },
+      "DELETE_ORIGINAL_MESSAGE": {
+        "label": "Delete original message",
+        "hint": "Delete user's message after successful webhook relay."
+      },
+      "ADD_DELETE_REACTION": {
+        "label": "Add ❌ delete reaction",
+        "hint": "Allows post author and moderators to retract the relayed post."
+      },
+      "ADD_LIKE_REACTION": {
+        "label": "Add 🩶 like reaction",
+        "hint": "Automatically adds a quick-like reaction to relayed posts."
+      },
+      "DELETE_FILES_ON_RETRACT": {
+        "label": "Delete files on ❌ retract",
+        "hint": "Remove stored post folder from disk when retracted via reaction."
+      },
+      "PROXY_URL": {
+        "label": "Outbound proxy (SOCKS5 / HTTP)",
+        "hint": "E.g. socks5://127.0.0.1:1080 (leave empty for direct connection)."
+      },
+      "WEB_HOST": {
+        "label": "Public gallery bind host",
+        "hint": "Network interface for the public gallery server."
+      },
+      "WEB_PORT": {
+        "label": "Public gallery port",
+        "hint": "Internal FastAPI port for the public web gallery."
+      },
+      "ADMIN_HOST": {
+        "label": "Admin panel bind host",
+        "hint": "Network interface for the isolated admin server."
+      },
+      "ADMIN_PORT": {
+        "label": "Admin panel port",
+        "hint": "Internal admin port exposed only via NPM + Authelia."
+      },
+      "ADMIN_TRUSTED_PROXIES": {
+        "label": "Trusted proxy IPs (comma-separated)",
+        "hint": "IP or CIDR of Nginx Proxy Manager (e.g. 192.168.50.2, 127.0.0.1)."
+      },
+      "ADMIN_AUTH_HEADER": {
+        "label": "Proxy auth user header",
+        "hint": "Usually Remote-User injected by Authelia/NPM."
+      },
+      "ADMIN_ALLOWED_USERS": {
+        "label": "Allowed admin usernames",
+        "hint": "Comma-separated whitelist; empty allows any Authelia-authenticated user."
+      },
+      "DATA_DIR": {
+        "label": "Post archive directory",
+        "hint": "Directory for stored media, meta.json, index.json, and queue.json."
+      },
+      "TEMP_DIR": {
+        "label": "Temporary encode directory",
+        "hint": "Keep on disk and OUTSIDE DATA_DIR (avoid RAM-backed tmpfs)."
+      },
+      "COOKIES_DIR": {
+        "label": "Cookies pool directory",
+        "hint": "Directory containing Netscape *.txt cookie files."
+      }
+    }
+  },
+  "queue": {
+    "subtitle": "Inspect active jobs, manage queue.json, and browse or delete archived posts.",
+    "tabQueue": "Queue",
+    "tabArchive": "Post Archive",
+    "activeTitle": "Running right now",
+    "pendingTitle": "Pending in queue.json",
+    "noActiveJobs": "No active processing jobs right now.",
+    "noPendingJobs": "Pending queue is empty.",
+    "colAuthor": "Sender",
+    "colLinks": "Links & comment",
+    "colProgress": "Progress",
+    "colQueuedAt": "Queued at",
+    "elapsed": "Elapsed",
+    "moreLinks": "+ {count} more link(s)",
+    "btnCancelJob": "Remove",
+    "btnClearQueue": "Clear queue",
+    "cancelJobTitle": "Remove queued job?",
+    "cancelJobBody": "Job for message {id} will be removed from queue.json and skipped.",
+    "clearQueueTitle": "Clear entire pending queue?",
+    "clearQueueBody": "All pending jobs in queue.json will be removed. Currently executing jobs will finish normally.",
+    "jobRemovedToast": "Removed job {id} from queue.",
+    "queueClearedToast": "Cleared pending queue ({count} job(s) removed).",
+    "stages": {
+      "starting": "Starting",
+      "extracting": "Extracting X",
+      "probing": "Probing / WebP",
+      "encoding": "Encoding ffmpeg",
+      "uploading": "Uploading to Discord"
+    }
+  },
+  "archive": {
+    "searchPlaceholder": "Search by author, @handle, text, token…",
+    "sort": {
+      "newest": "Newest first",
+      "oldest": "Oldest first",
+      "largest": "Largest first",
+      "fifo": "FIFO queue order"
+    },
+    "showingCount": "Showing {shown} of {filtered} (total {all})",
+    "empty": "No archived posts match your search.",
+    "fifoTooltip": "Position in automatic FIFO disk cleanup queue",
+    "sentBy": "Sent by",
+    "btnGallery": "Gallery",
+    "prevPage": "Prev",
+    "nextPage": "Next",
+    "pageOf": "Page {page} of {total}",
+    "deleteModalTitle": "Choose how to delete this post",
+    "deleteModalTarget": "Post: {target} ({size})",
+    "deleteDiskTitle": "Disk only (mark in Discord)",
+    "deleteDiskDesc": "Deletes media files from disk and edits the Discord message with a 'deleted from bot server' marker (like FIFO cleanup).",
+    "deleteFullTitle": "Full retract (disk + Discord)",
+    "deleteFullDesc": "Deletes media files from disk and deletes the webhook messages from Discord chat (same as ❌ reaction).",
+    "deleteFullNoMsgDesc": "Deletes post folder from disk (no linked Discord messages found).",
+    "deletedDiskToast": "Deleted files for post {folder} from disk.",
+    "deletedFullToast": "Fully retracted post {folder}.",
+    "botOfflineRetractWarn": "Files were deleted from disk, but the bot is currently offline so Discord messages could not be deleted."
+  },
+  "monitoring": {
+    "title": "Monitoring & Telemetry",
+    "subtitle": "Container load metrics (/proc, SQLite WAL) and media processing statistics.",
+    "ranges": {
+      "1h": "1h",
+      "6h": "6h",
+      "24h": "24h",
+      "7d": "7d"
+    },
+    "windows": {
+      "24h": "24h",
+      "7d": "7d",
+      "all": "All time"
+    },
+    "liveCpu": "Container CPU",
+    "botProcCpu": "Bot process",
+    "liveRam": "RAM Used",
+    "liveDisk": "Disk Free",
+    "liveActivity": "Active / Queue",
+    "chartCpu": "CPU Usage (%)",
+    "chartRam": "Container RAM & Bot VmRSS",
+    "chartDisk": "Free Disk & Archive Size",
+    "chartQueue": "Queue & ffmpeg Encodes",
+    "legendContainer": "Container",
+    "legendBotProc": "Bot process",
+    "legendRamUsed": "RAM used",
+    "legendDiskFree": "Free disk",
+    "legendArchiveSize": "Archive size",
+    "legendPending": "Pending queue",
+    "legendActiveJobs": "Active jobs",
+    "noChartPoints": "Metrics are sampled every 30 seconds — check back shortly.",
+    "botStatsTitle": "Bot Processing Statistics",
+    "processedPosts": "Successful posts",
+    "failedCount": "Failed",
+    "downloadedTraffic": "Downloaded traffic",
+    "filesCount": "Files",
+    "extractorsRatio": "gallery-dl / yt-dlp",
+    "avgProcessTime": "Avg post time",
+    "avgProcessHint": "From extraction start to Discord relay",
+    "cookieDistTitle": "Cookie Load Distribution (7 days)",
+    "noCookieStats": "No cookie usage statistics recorded yet."
+  },
+  "users": {
+    "title": "Users (Clients)",
+    "subtitle": "Cumulative Discord sender statistics (persists across FIFO cleanup) and queue priority groundwork.",
+    "totalUsers": "Unique users",
+    "totalPosts": "Total posts",
+    "totalTraffic": "Cumulative traffic",
+    "searchPlaceholder": "Search by display name or Discord ID…",
+    "allGuilds": "All servers (Guilds)",
+    "sort": {
+      "bytes": "By total traffic",
+      "posts": "By post count",
+      "recent": "By last activity"
+    },
+    "colUser": "User",
+    "colPosts": "Posts",
+    "colTotalUsage": "Total usage",
+    "colOnDisk": "Currently on disk",
+    "colLastActive": "Activity",
+    "colPriority": "Priority",
+    "onDiskPosts": "Archived posts: {count}",
+    "firstSeen": "First seen",
+    "priorityLow": "Low",
+    "priorityDefault": "Default",
+    "priorityHigh": "High",
+    "priorityTooltip": "Phase 2 groundwork: queue priority tier (0 = low, 1 = default, 2 = high)",
+    "empty": "No users recorded yet — stats will accumulate as posts are processed."
+  },
+  "logs": {
+    "subtitle": "Real-time bot log streaming (SSE) and persistent administrator audit trail.",
+    "tabLive": "Live Logs",
+    "tabAudit": "Audit Log",
+    "modulePlaceholder": "Module (app.bot…)",
+    "searchPlaceholder": "Filter log messages…",
+    "sseConnected": "SSE: Live",
+    "sseReconnecting": "SSE: Reconnecting…",
+    "pauseScroll": "Pause scroll",
+    "resumeScroll": "Resume scroll",
+    "clearBtn": "Clear view",
+    "empty": "No log records match the active filters.",
+    "auditSearchPlaceholder": "Search admin, target, details…",
+    "allActions": "All actions",
+    "colTime": "Time",
+    "colAdmin": "Admin",
+    "colAction": "Action",
+    "colTarget": "Target",
+    "colDetails": "Details",
+    "auditEmpty": "Audit log is empty."
+  }
+}

@@ -18,15 +18,15 @@ git pull
 # Миграция устаревшего config/cookies.txt -> config/cookies/
 COOKIES_DIR="${PROJECT_DIR}/config/cookies"
 LEGACY_COOKIES="${PROJECT_DIR}/config/cookies.txt"
+DATA_DIR="${PROJECT_DIR}/data"
 TMP_DIR="${PROJECT_DIR}/tmp"
+ENV_FILE="${PROJECT_DIR}/.env"
 
-if [ ! -d "$COOKIES_DIR" ]; then
-    mkdir -p "$COOKIES_DIR" 2>/dev/null || $SUDO mkdir -p "$COOKIES_DIR"
-fi
-
-if [ ! -d "$TMP_DIR" ]; then
-    mkdir -p "$TMP_DIR" 2>/dev/null || $SUDO mkdir -p "$TMP_DIR"
-fi
+for dir_path in "$COOKIES_DIR" "$DATA_DIR" "$TMP_DIR"; do
+    if [ ! -d "$dir_path" ]; then
+        mkdir -p "$dir_path" 2>/dev/null || $SUDO mkdir -p "$dir_path"
+    fi
+done
 
 if $SUDO test -f "$LEGACY_COOKIES"; then
     if ! $SUDO test -e "${COOKIES_DIR}/1.txt"; then
@@ -47,10 +47,14 @@ fi
 
 # Права доступа для изолированного пользователя xbot (если он существует в системе)
 if id -u xbot >/dev/null 2>&1; then
-    echo "Настройка прав доступа к ${COOKIES_DIR} и ${TMP_DIR} для пользователя xbot..."
-    $SUDO chown -R xbot:xbot "$COOKIES_DIR" "$TMP_DIR"
-    $SUDO chmod 750 "$COOKIES_DIR" "$TMP_DIR"
+    echo "Настройка прав доступа к ${COOKIES_DIR}, ${DATA_DIR}, ${TMP_DIR} и ${ENV_FILE} для пользователя xbot..."
+    $SUDO chown -R xbot:xbot "$COOKIES_DIR" "$DATA_DIR" "$TMP_DIR"
+    $SUDO chmod 750 "$COOKIES_DIR" "$DATA_DIR" "$TMP_DIR"
     $SUDO find "$COOKIES_DIR" -maxdepth 1 -type f -name '*.txt' -exec chmod 640 {} +
+    if $SUDO test -f "$ENV_FILE"; then
+        $SUDO chown xbot:xbot "$ENV_FILE"
+        $SUDO chmod 600 "$ENV_FILE"
+    fi
 fi
 
 # Обновление параметров аллокатора glibc в systemd-юните

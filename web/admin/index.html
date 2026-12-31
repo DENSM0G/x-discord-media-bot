@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>xBot Admin</title>
+  <link rel="stylesheet" href="/static/admin.css?v=1.4.0">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Status & Control Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">☰</button>
+        <div class="brand">
+          <span class="brand-dot" id="bot-status-dot"></span>
+          <span class="brand-title">xBot Admin</span>
+        </div>
+        <div class="bot-identity" id="bot-identity" title="">
+          <span id="bot-conn-text" data-i18n="status.loading">Loading…</span>
+          <span class="ping-pill" id="bot-ping-pill" hidden>— ms</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="mode-group" id="mode-switcher" role="group" aria-label="Bot mode">
+          <button type="button" class="mode-pill" data-mode="RUNNING" data-i18n="modes.RUNNING">Running</button>
+          <button type="button" class="mode-pill" data-mode="PAUSED_QUEUE" data-i18n="modes.PAUSED_QUEUE">Pause Queue</button>
+          <button type="button" class="mode-pill" data-mode="PAUSED_IGNORE" data-i18n="modes.PAUSED_IGNORE">Ignore</button>
+          <button type="button" class="mode-pill mode-pill-danger" data-mode="STOPPED" data-i18n="modes.STOPPED">Stop</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="topbar-badges">
+          <span class="mini-badge" id="badge-cookies" title="Cookies">🍪 —</span>
+          <span class="mini-badge" id="badge-queue" title="Queue">⏳ —</span>
+          <span class="mini-badge" id="badge-disk" title="Free disk">💾 —</span>
+        </div>
+
+        <button type="button" class="btn btn-secondary btn-sm" id="restart-btn" data-i18n="topbar.restart">
+          ↻ Restart
+        </button>
+
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="ru">RU</button>
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+        </div>
+
+        <span class="user-pill" id="admin-user-pill">—</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Mobile Drawer Backdrop -->
+      <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+      <!-- Left Sidebar Navigation -->
+      <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+        <nav class="nav-list" id="nav-list">
+          <a href="#dashboard" class="nav-item active" data-view="dashboard">
+            <span class="nav-icon">◈</span>
+            <span class="nav-label" data-i18n="nav.dashboard">Dashboard</span>
+          </a>
+          <a href="#cookies" class="nav-item" data-view="cookies">
+            <span class="nav-icon">🍪</span>
+            <span class="nav-label" data-i18n="nav.cookies">Cookies</span>
+          </a>
+          <a href="#queue" class="nav-item" data-view="queue">
+            <span class="nav-icon">▤</span>
+            <span class="nav-label" data-i18n="nav.queue">Queue &amp; Archive</span>
+          </a>
+          <a href="#monitoring" class="nav-item" data-view="monitoring">
+            <span class="nav-icon">∿</span>
+            <span class="nav-label" data-i18n="nav.monitoring">Monitoring</span>
+          </a>
+          <a href="#users" class="nav-item" data-view="users">
+            <span class="nav-icon">◉</span>
+            <span class="nav-label" data-i18n="nav.users">Users</span>
+          </a>
+          <a href="#settings" class="nav-item" data-view="settings">
+            <span class="nav-icon">⚙</span>
+            <span class="nav-label" data-i18n="nav.settings">Settings</span>
+          </a>
+          <a href="#logs" class="nav-item" data-view="logs">
+            <span class="nav-icon">⌘</span>
+            <span class="nav-label" data-i18n="nav.logs">Logs &amp; Audit</span>
+          </a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-meta">
+            <span data-i18n="sidebar.version">Version</span>
+            <code id="service-version">—</code>
+          </div>
+          <div class="sidebar-meta">
+            <span data-i18n="sidebar.uptime">Uptime</span>
+            <span id="service-uptime">—</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main SPA Content Area -->
+      <main class="main-content">
+        <div class="alert-banner alert-warning" id="restart-banner" hidden>
+          <div class="alert-banner-text">
+            <strong data-i18n="banners.restartTitle">Restart required</strong>
+            <span id="restart-banner-keys"></span>
+          </div>
+          <button type="button" class="btn btn-warning btn-sm" id="restart-banner-btn" data-i18n="banners.restartNow">
+            Restart now
+          </button>
+        </div>
+
+        <div class="alert-banner alert-danger" id="bot-error-banner" hidden>
+          <div class="alert-banner-text">
+            <strong data-i18n="banners.botErrorTitle">Bot error</strong>
+            <span id="bot-error-text"></span>
+          </div>
+        </div>
+
+        <div id="view-root" class="view-root" aria-live="polite"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <!-- Reusable Confirmation Modal -->
+  <div class="modal-backdrop" id="confirm-modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card card">
+      <div class="modal-header">
+        <h2 class="modal-title" id="modal-title">Confirm</h2>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-message"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="modal-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="modal-confirm-btn">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/admin.js?v=1.4.0" defer></script>
+  <script src="/static/views/cookies.js?v=1.4.0" defer></script>
+  <script src="/static/views/queue.js?v=1.4.0" defer></script>
+  <script src="/static/views/settings.js?v=1.4.0" defer></script>
+  <script src="/static/charts.js?v=1.4.0" defer></script>
+  <script src="/static/views/monitoring.js?v=1.4.0" defer></script>
+  <script src="/static/views/users.js?v=1.4.0" defer></script>
+  <script src="/static/views/logs.js?v=1.4.0" defer></script>
+</body>
+</html>

@@ -4,20 +4,23 @@ import asyncio
 import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 
-import aiohttp
 import uvicorn
 
-from app.bot import XMediaBot
-from app.config import Config, load_config
+from app.admin_web import AdminContext, create_admin_app
+from app.config import Config
+from app.config_manager import ConfigManager
+from app.controller import BotController
 from app.cookies import CookiePool
 from app.extractor import create_cdn_session
 from app.storage import StorageManager
+from app.telemetry import LogRingBufferHandler, TelemetryManager
 from app.web import create_web_app
 
 
-def _setup_logging() -> None:
+def _setup_logging() -> LogRingBufferHandler:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
@@ -26,6 +29,9 @@ def _setup_logging() -> None:
     )
     logging.getLogger("discord.gateway").setLevel(logging.INFO)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    ring_handler = LogRingBufferHandler()
+    logging.getLogger().addHandler(ring_handler)
+    return ring_handler
 
 
 def _unescape_mount_path(raw: str) -> str:
@@ -95,43 +101,15 @@ def _check_temp_dir_filesystem(temp_dir: Path, data_dir: Path, logger: logging.L
             )
 
 
-def _create_discord_bot(
-    config: Config,
-    storage: StorageManager,
-    cookie_pool: CookiePool,
-    *,
-    cdn_session: aiohttp.ClientSession,
-    cdn_http_proxy: str | None,
-) -> XMediaBot:
-    connector = None
-    http_proxy: str | None = None
-
-    if config.proxy_url:
-        if config.proxy_url.lower().startswith(("socks4://", "socks5://", "socks5h://")):
-            from aiohttp_socks import ProxyConnector
-
-            # Use rdns=True so DNS queries for Discord also tunnel through SOCKS5/Xray
-            normalized = config.proxy_url.replace("socks5h://", "socks5://", 1)
-            connector = ProxyConnector.from_url(normalized, rdns=True)
-            logging.getLogger(__name__).info("Discord client using SOCKS proxy: %s", config.proxy_url)
-        else:
-            http_proxy = config.proxy_url
-            logging.getLogger(__name__).info("Discord client using HTTP proxy: %s", config.proxy_url)
-
-    return XMediaBot(
-        config=config,
-        storage=storage,
-        cookie_pool=cookie_pool,
-        connector=connector,
-        proxy=http_proxy,
-        cdn_session=cdn_session,
-        cdn_http_proxy=cdn_http_proxy,
-    )
-
-
-async def _run_services() -> None:
+async def _run_services(log_buffer: LogRingBufferHandler) -> None:
     logger = logging.getLogger("app.main")
-    config = load_config()
+    service_started_at = time.time()
+
+    config_manager = ConfigManager(require_token=False)
+    config = config_manager.current
+
+    if not config.admin_enabled and not config.has_valid_discord_token:
+        raise ValueError("DISCORD_TOKEN is missing or left as placeholder in .env (and ADMIN_ENABLED=0)")
 
     # Clean up leftover temp files from any previous crashed run
     if config.temp_dir.exists():
@@ -155,35 +133,89 @@ async def _run_services() -> None:
 
     cdn_session, cdn_http_proxy = create_cdn_session(config)
 
-    web_app = create_web_app(config=config, storage=storage)
-    uvicorn_config = uvicorn.Config(
-        app=web_app,
-        host=config.web_host,
-        port=config.web_port,
-        log_level="info",
-        access_log=False,
-    )
-    web_server = uvicorn.Server(uvicorn_config)
+    telemetry = TelemetryManager(data_dir=config.data_dir)
 
-    bot = _create_discord_bot(
-        config,
-        storage,
-        cookie_pool,
+    controller = BotController(
+        config_manager=config_manager,
+        storage=storage,
+        cookie_pool=cookie_pool,
         cdn_session=cdn_session,
         cdn_http_proxy=cdn_http_proxy,
+        telemetry=telemetry,
     )
 
-    async def _run_bot() -> None:
-        try:
-            await bot.start(config.discord_token)
-        finally:
-            if not bot.is_closed():
-                await bot.close()
+    def _on_config_changed(new_cfg: Config, changed_keys: set[str]) -> None:
+        if "MIN_FREE_SPACE_GB" in changed_keys:
+            storage.update_min_free_space(new_cfg.min_free_space_bytes)
+        if changed_keys & {"COOKIE_COOLDOWN_SEC", "ALLOW_ANONYMOUS_FALLBACK"}:
+            cookie_pool.update_settings(
+                cooldown_sec=new_cfg.cookie_cooldown_sec,
+                allow_anonymous_fallback=new_cfg.allow_anonymous_fallback,
+            )
+        controller.on_config_updated(new_cfg, changed_keys)
+
+    config_manager.subscribe(_on_config_changed)
+
+    restart_event = asyncio.Event()
+
+    def _request_restart() -> None:
+        if not restart_event.is_set():
+            logger.info("Initiating graceful shutdown for systemd restart...")
+            restart_event.set()
+
+    # Public Gallery Server (WEB_PORT — zero admin routes)
+    public_app = create_web_app(config=config, storage=storage, config_manager=config_manager)
+    public_server = uvicorn.Server(
+        uvicorn.Config(
+            app=public_app,
+            host=config.web_host,
+            port=config.web_port,
+            log_level="info",
+            access_log=False,
+        )
+    )
+
+    servers: list[uvicorn.Server] = [public_server]
+    tasks: set[asyncio.Task[object]] = {
+        asyncio.create_task(public_server.serve(), name="uvicorn-public"),
+        asyncio.create_task(restart_event.wait(), name="restart-signal"),
+    }
+
+    # Admin Web Panel Server (ADMIN_PORT — isolated behind NPM + Authelia)
+    if config.admin_enabled:
+        admin_ctx = AdminContext(
+            config_manager=config_manager,
+            storage=storage,
+            cookie_pool=cookie_pool,
+            controller=controller,
+            request_restart=_request_restart,
+            service_started_at=service_started_at,
+            telemetry=telemetry,
+            log_buffer=log_buffer,
+        )
+        admin_app = create_admin_app(admin_ctx)
+        admin_server = uvicorn.Server(
+            uvicorn.Config(
+                app=admin_app,
+                host=config.admin_host,
+                port=config.admin_port,
+                log_level="info",
+                access_log=False,
+            )
+        )
+        servers.append(admin_server)
+        tasks.add(asyncio.create_task(admin_server.serve(), name="uvicorn-admin"))
+
+    await controller.start_initial()
+    telemetry.start_collector(storage=storage, cookie_pool=cookie_pool, controller=controller)
 
     logger.info(
-        "Starting services (web=%s:%d, codec=%s, preset=%s, view=%s, max_jobs=%d, max_encodes=%d, min_ram=%dMB, temp_dir=%s)...",
+        "Starting services (public=%s:%d, admin=%s, bot_mode=%s, codec=%s, preset=%s, view=%s, "
+        "max_jobs=%d, max_encodes=%d, min_ram=%dMB, temp_dir=%s)...",
         config.web_host,
         config.web_port,
+        f"{config.admin_host}:{config.admin_port}" if config.admin_enabled else "disabled",
+        controller.mode.value,
         config.video_codec,
         config.video_preset,
         config.default_view_mode,
@@ -193,40 +225,45 @@ async def _run_services() -> None:
         config.temp_dir,
     )
 
-    web_task = asyncio.create_task(web_server.serve(), name="uvicorn")
-    bot_task = asyncio.create_task(_run_bot(), name="discord-bot")
-
     try:
-        done, pending = await asyncio.wait(
-            {web_task, bot_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
+            if task.cancelled():
+                continue
             exc = task.exception()
             if exc is not None:
-                logger.error("Service '%s' crashed: %s", task.get_name(), exc)
-        web_server.should_exit = True
-        if not bot.is_closed():
-            await bot.close()
+                logger.error("Service task '%s' crashed: %s", task.get_name(), exc)
+
+        for srv in servers:
+            srv.should_exit = True
+        await controller.shutdown()
+
         for task in pending:
+            if task.get_name() == "restart-signal":
+                task.cancel()
+                continue
             try:
                 await asyncio.wait_for(task, timeout=10.0)
             except asyncio.TimeoutError:
                 task.cancel()
+            except asyncio.CancelledError:
+                pass
     except asyncio.CancelledError:
-        web_server.should_exit = True
-        if not bot.is_closed():
-            await bot.close()
+        for srv in servers:
+            srv.should_exit = True
+        await controller.shutdown()
         raise
     finally:
+        await telemetry.stop_collector()
+        telemetry.close()
         if not cdn_session.closed:
             await cdn_session.close()
 
 
 def main() -> None:
-    _setup_logging()
+    log_buffer = _setup_logging()
     try:
-        asyncio.run(_run_services())
+        asyncio.run(_run_services(log_buffer))
     except KeyboardInterrupt:
         pass
 

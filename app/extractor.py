@@ -127,6 +127,7 @@ class ExtractedPost:
     quoted_author_handle: str | None = None
     quoted_url: str | None = None
     extractor_used: str = "gallery-dl"
+    cookie_used: str = ""
 
 
 def normalize_x_url(raw_url: str) -> str:
@@ -438,6 +439,8 @@ async def _probe_with_gallery_dl(
     url: str,
     config: Config,
     cookie_pool: CookiePool,
+    *,
+    cookie_out: list[str] | None = None,
 ) -> tuple[
     dict[str, Any] | None,
     list[dict[str, Any]],
@@ -480,6 +483,8 @@ async def _probe_with_gallery_dl(
             main_meta, main_media, quoted_meta, quoted_media = _parse_gallery_dl_payload(parsed_payload)
             has_useful_data = bool(main_meta or main_media or quoted_meta or quoted_media)
             if code == 0 and has_useful_data:
+                if cookie_out is not None:
+                    cookie_out[:] = [cookie_path.name if cookie_path is not None else "<anonymous>"]
                 return AttemptOutcome(ok=True, value=(main_meta, main_media, quoted_meta, quoted_media))
 
             if stderr_kind != CookieErrorKind.NONE:
@@ -496,6 +501,8 @@ async def _probe_with_gallery_dl(
                 )
 
             if has_useful_data:
+                if cookie_out is not None:
+                    cookie_out[:] = [cookie_path.name if cookie_path is not None else "<anonymous>"]
                 return AttemptOutcome(ok=True, value=(main_meta, main_media, quoted_meta, quoted_media))
 
             if code == 0:
@@ -642,6 +649,8 @@ async def _download_with_yt_dlp(
     download_dir: Path,
     config: Config,
     cookie_pool: CookiePool,
+    *,
+    cookie_out: list[str] | None = None,
 ) -> tuple[list[Path], dict[str, Any]]:
     """Fallback extractor via yt-dlp using the shared CookiePool for 429/401/403 rotation."""
     async def _attempt(cookie_path: Path | None) -> AttemptOutcome[tuple[list[Path], dict[str, Any]]]:
@@ -697,6 +706,8 @@ async def _download_with_yt_dlp(
             for info_file in info_files:
                 info_file.unlink(missing_ok=True)
 
+        if cookie_out is not None:
+            cookie_out[:] = [cookie_path.name if cookie_path is not None else "<anonymous>"]
         return AttemptOutcome(ok=True, value=(files, info_data))
 
     return await cookie_pool.execute(_attempt, context_label=f"yt-dlp {url}")
@@ -745,9 +756,10 @@ async def extract_post(
         quoted_media_items: list[dict[str, Any]] = []
         gallery_err: Exception | None = None
 
+        used_cookie_box: list[str] = []
         try:
             main_raw_meta, main_media_items, quoted_raw_meta, quoted_media_items = (
-                await _probe_with_gallery_dl(canonical_url, config, pool)
+                await _probe_with_gallery_dl(canonical_url, config, pool, cookie_out=used_cookie_box)
             )
         except NoValidCookiesError as exc:
             raise ExtractionError(str(exc)) from exc
@@ -815,6 +827,7 @@ async def extract_post(
                     staging_dir,
                     config,
                     pool,
+                    cookie_out=used_cookie_box,
                 )
                 extractor_used = "yt-dlp"
                 gif_filenames = {f.name for f in downloaded_files if f.suffix.lower() == ".gif"}
@@ -873,6 +886,153 @@ async def extract_post(
             quoted_author_handle=quoted_author_handle,
             quoted_url=quoted_url,
             extractor_used=extractor_used,
+            cookie_used=used_cookie_box[0] if used_cookie_box else "",
         )
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+@dataclass
+class CookieTestResult:
+    """Result of an isolated single-cookie gallery-dl -j probe (zero disk media downloads)."""
+    status: str  # "ok" | "rate_limit" | "auth_expired" | "forbidden" | "not_found_or_empty" | "timeout" | "error"
+    ok: bool
+    elapsed_ms: int
+    canonical_url: str
+    author_name: str | None = None
+    author_handle: str | None = None
+    tweet_id: str | None = None
+    media_count: int = 0
+    quoted_media_count: int = 0
+    retry_after_sec: int | None = None
+    error_message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "ok": self.ok,
+            "elapsed_ms": self.elapsed_ms,
+            "canonical_url": self.canonical_url,
+            "author_name": self.author_name,
+            "author_handle": self.author_handle,
+            "tweet_id": self.tweet_id,
+            "media_count": self.media_count,
+            "quoted_media_count": self.quoted_media_count,
+            "retry_after_sec": self.retry_after_sec,
+            "error_message": self.error_message,
+        }
+
+
+async def probe_single_cookie(
+    raw_url: str,
+    config: Config,
+    cookie_path: Path,
+    *,
+    timeout: float = 30.0,
+) -> CookieTestResult:
+    """
+    Runs a single lightweight `gallery-dl -j` probe against `cookie_path` directly,
+    bypassing CookiePool Round-Robin and downloading zero media files to disk.
+    """
+    cleaned_raw = str(raw_url or "").strip()
+    if not cleaned_raw or not X_URL_REGEX.search(cleaned_raw):
+        raise ValueError("INVALID_TEST_URL")
+
+    canonical_url = normalize_x_url(cleaned_raw)
+    cmd = _gallery_dl_probe_cmd(canonical_url, config, cookie_path)
+    started = time.monotonic()
+
+    try:
+        code, stdout, stderr = await _run_subprocess(cmd, timeout=timeout)
+    except ExtractionError as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        msg = str(exc)
+        status = "timeout" if "timed out" in msg.lower() else "error"
+        return CookieTestResult(
+            status=status,
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            canonical_url=canonical_url,
+            error_message=msg[:400],
+        )
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    stderr_clean = stderr.strip()
+    stderr_kind = classify_cookie_error(stderr_clean)
+
+    parsed_payload: list[Any] | None = None
+    if stdout.strip():
+        try:
+            raw_json = json.loads(stdout)
+            if isinstance(raw_json, list):
+                parsed_payload = raw_json
+        except json.JSONDecodeError:
+            parsed_payload = None
+
+    if parsed_payload is not None:
+        main_meta, main_media, quoted_meta, quoted_media = _parse_gallery_dl_payload(parsed_payload)
+        has_useful_data = bool(main_meta or main_media or quoted_meta or quoted_media)
+
+        if has_useful_data and (code == 0 or stderr_kind == CookieErrorKind.NONE):
+            parsed_meta = _parse_gallery_dl_meta(main_meta or quoted_meta or {})
+            return CookieTestResult(
+                status="ok",
+                ok=True,
+                elapsed_ms=elapsed_ms,
+                canonical_url=canonical_url,
+                author_name=parsed_meta.get("author_name") or None,
+                author_handle=parsed_meta.get("author_handle") or None,
+                tweet_id=parsed_meta.get("tweet_id") or None,
+                media_count=len(main_media),
+                quoted_media_count=len(quoted_media),
+            )
+
+        if code == 0 and not has_useful_data and stderr_kind == CookieErrorKind.NONE:
+            return CookieTestResult(
+                status="not_found_or_empty",
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                canonical_url=canonical_url,
+                error_message=stderr_clean[:400] or "Post returned no metadata or media.",
+            )
+
+    error_text = stderr_clean or stdout.strip()
+    err_kind = stderr_kind if stderr_kind != CookieErrorKind.NONE else classify_cookie_error(error_text)
+
+    if err_kind == CookieErrorKind.RATE_LIMIT:
+        retry_after = parse_ratelimit_wait_seconds(error_text, config.cookie_cooldown_sec)
+        return CookieTestResult(
+            status="rate_limit",
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            canonical_url=canonical_url,
+            retry_after_sec=retry_after,
+            error_message=error_text[:400] or "HTTP 429 Rate limit exceeded",
+        )
+
+    if err_kind == CookieErrorKind.AUTH_EXPIRED:
+        return CookieTestResult(
+            status="auth_expired",
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            canonical_url=canonical_url,
+            error_message=error_text[:400] or "HTTP 401 Unauthorized / expired cookie",
+        )
+
+    if err_kind == CookieErrorKind.FORBIDDEN:
+        return CookieTestResult(
+            status="forbidden",
+            ok=False,
+            elapsed_ms=elapsed_ms,
+            canonical_url=canonical_url,
+            error_message=error_text[:400] or "HTTP 403 Forbidden",
+        )
+
+    return CookieTestResult(
+        status="error",
+        ok=False,
+        elapsed_ms=elapsed_ms,
+        canonical_url=canonical_url,
+        error_message=error_text[:400] or f"gallery-dl exited with rc={code}",
+    )
+

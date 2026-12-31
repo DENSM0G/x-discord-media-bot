@@ -8,17 +8,19 @@ import re
 import shutil
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 logger = logging.getLogger("app.cookies")
 
 T = TypeVar("T")
 
 COOLDOWN_POLL_INTERVAL_SEC = 5.0
+MAX_COOKIE_FILE_BYTES = 512 * 1024  # 512 KiB
+COOKIE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.txt$")
 
 # Error signature matchers (applied ONLY to stderr / non-JSON error output, never to tweet text)
 _RATE_LIMIT_RE = re.compile(
@@ -27,7 +29,7 @@ _RATE_LIMIT_RE = re.compile(
     r"|status(?:\s+code)?\s*[:=]?\s*429\b"
     r"|['\x22\[\(\s]429\b(?:\s+too\s+many)?"
     r"|too\s+many\s+requests"
-    r"|rate\s*limit\s*exceeded"
+    r"|rate\s*limit\s+exceeded"
     r"|ratelimit.*abort"
     r"|abort.*ratelimit"
     r")",
@@ -67,8 +69,7 @@ _FORBIDDEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# gallery-dl / yt-dlp rate-limit reset time patterns, e.g.:
-# "until 14:35:00", "until 2026-12-31 14:35:00", "retry-after: 842"
+# gallery-dl / yt-dlp rate-limit reset time patterns
 _UNTIL_DATETIME_RE = re.compile(
     r"until\s+(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2})",
     re.IGNORECASE,
@@ -98,6 +99,16 @@ class CookieErrorKind(Enum):
 
 class CookiePoolError(RuntimeError):
     """Base error raised by CookiePool."""
+
+
+class CookieManagementError(CookiePoolError):
+    """Structured error raised by admin cookie management operations."""
+
+    def __init__(self, error_code: str, detail: str, status_code: int = 400) -> None:
+        super().__init__(detail)
+        self.error_code = error_code
+        self.detail = detail
+        self.status_code = status_code
 
 
 class NoValidCookiesError(CookiePoolError):
@@ -137,9 +148,171 @@ class _CookieEntry:
     path: Path
     name: str
     mtime_ns: int
+    file_size_bytes: int = 0
     status: CookieStatus = CookieStatus.ACTIVE
     cooldown_until_mono: float = 0.0
     cooldown_until_wall: float = 0.0
+    success_count: int = 0
+    rate_limit_count: int = 0
+    auth_error_count: int = 0
+    forbidden_count: int = 0
+    last_used_ts: int | None = None
+    last_success_ts: int | None = None
+    last_error_ts: int | None = None
+    last_error_reason: str = ""
+    netscape_meta: dict[str, Any] = field(default_factory=dict)
+
+
+def validate_cookie_filename(filename: str) -> str:
+    """Validates a cookie filename strictly against path traversal and unsafe characters."""
+    cleaned = str(filename or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not COOKIE_FILENAME_RE.match(cleaned)
+    ):
+        raise CookieManagementError(
+            "INVALID_COOKIE_FILENAME",
+            "Cookie filename must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\.txt$ without path separators.",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _is_x_cookie_domain(raw_domain: str) -> bool:
+    dom = raw_domain.strip().lower().lstrip(".")
+    return (
+        dom == "x.com"
+        or dom.endswith(".x.com")
+        or dom == "twitter.com"
+        or dom.endswith(".twitter.com")
+    )
+
+
+def inspect_netscape_cookies(content: str, now_ts: int | None = None) -> dict[str, Any]:
+    """
+    Parses Netscape cookie text and extracts safe diagnostics WITHOUT ever returning cookie values.
+    Supports standard 7-column tab-separated lines including `#HttpOnly_` prefixed rows.
+    """
+    now = int(now_ts if now_ts is not None else time.time())
+    total_cookies = 0
+    x_cookies = 0
+    has_auth_token = False
+    has_ct0 = False
+    has_twid = False
+    auth_token_exp_candidates: list[int] = []
+    ct0_exp_candidates: list[int] = []
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+
+        domain = parts[0].strip()
+        if not domain:
+            continue
+
+        name = parts[5].strip()
+        if not name:
+            continue
+
+        total_cookies += 1
+
+        exp_raw = parts[4].strip()
+        exp_ts: int | None = None
+        if exp_raw.isdigit():
+            parsed_exp = int(exp_raw)
+            if parsed_exp > 0:
+                exp_ts = parsed_exp
+
+        if _is_x_cookie_domain(domain):
+            x_cookies += 1
+            if name == "auth_token":
+                has_auth_token = True
+                if exp_ts is not None:
+                    auth_token_exp_candidates.append(exp_ts)
+            elif name == "ct0":
+                has_ct0 = True
+                if exp_ts is not None:
+                    ct0_exp_candidates.append(exp_ts)
+            elif name == "twid":
+                has_twid = True
+
+    auth_token_expires_ts = max(auth_token_exp_candidates) if auth_token_exp_candidates else None
+    ct0_expires_ts = max(ct0_exp_candidates) if ct0_exp_candidates else None
+
+    expiry_values = [ts for ts in (auth_token_expires_ts, ct0_expires_ts) if ts is not None and ts > 0]
+    nearest_auth_expiry_ts = min(expiry_values) if expiry_values else None
+    is_date_expired = bool(
+        (auth_token_expires_ts is not None and 0 < auth_token_expires_ts < now)
+        or (ct0_expires_ts is not None and 0 < ct0_expires_ts < now)
+    )
+
+    warnings: list[str] = []
+    if x_cookies == 0:
+        warnings.append("NO_X_DOMAIN_COOKIES")
+    if not has_auth_token:
+        warnings.append("MISSING_AUTH_TOKEN")
+    if not has_ct0:
+        warnings.append("MISSING_CT0")
+    if is_date_expired:
+        warnings.append("AUTH_COOKIE_DATE_EXPIRED")
+
+    return {
+        "total_cookies": total_cookies,
+        "x_cookies": x_cookies,
+        "has_auth_token": has_auth_token,
+        "has_ct0": has_ct0,
+        "has_twid": has_twid,
+        "auth_token_expires_ts": auth_token_expires_ts,
+        "ct0_expires_ts": ct0_expires_ts,
+        "nearest_auth_expiry_ts": nearest_auth_expiry_ts,
+        "is_date_expired": is_date_expired,
+        "warnings": warnings,
+    }
+
+
+def _inspect_cookie_path(path: Path) -> dict[str, Any]:
+    try:
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) > MAX_COOKIE_FILE_BYTES:
+            return {
+                "total_cookies": 0,
+                "x_cookies": 0,
+                "has_auth_token": False,
+                "has_ct0": False,
+                "has_twid": False,
+                "auth_token_expires_ts": None,
+                "ct0_expires_ts": None,
+                "nearest_auth_expiry_ts": None,
+                "is_date_expired": False,
+                "warnings": ["COOKIE_FILE_TOO_LARGE"],
+            }
+        text = raw_bytes.decode("utf-8", errors="replace")
+        return inspect_netscape_cookies(text)
+    except OSError:
+        return {
+            "total_cookies": 0,
+            "x_cookies": 0,
+            "has_auth_token": False,
+            "has_ct0": False,
+            "has_twid": False,
+            "auth_token_expires_ts": None,
+            "ct0_expires_ts": None,
+            "nearest_auth_expiry_ts": None,
+            "is_date_expired": False,
+            "warnings": ["UNREADABLE_FILE"],
+        }
 
 
 def classify_cookie_error(text: str) -> CookieErrorKind:
@@ -189,7 +362,6 @@ def parse_ratelimit_wait_seconds(text: str, default_sec: int) -> int:
             parsed_t = datetime.strptime(t_match.group(1), "%H:%M:%S").time()
             target = datetime.combine(now_dt.date(), parsed_t)
             delta = (target - now_dt).total_seconds()
-            # Handle midnight rollover (e.g. now=23:55, until=00:10)
             if delta < -60.0:
                 target += timedelta(days=1)
                 delta = (target - now_dt).total_seconds()
@@ -229,6 +401,7 @@ class CookiePool:
     - Hot-reload on every acquisition (additions, removals, mtime recovery of EXPIRED files)
     - Round-Robin selection across ACTIVE files protected by asyncio.Lock
     - Differentiated handling of 429 (COOLDOWN), 401 (EXPIRED), and 403 (cross-account verification)
+    - Admin CRUD, manual status reset, session counters, and write-only Netscape metadata inspection
     """
 
     def __init__(
@@ -251,6 +424,373 @@ class CookiePool:
         # Track already-logged filesystem issues so hot-reload does not spam journalctl
         self._last_dir_warning: str | None = None
         self._skipped_warnings: dict[str, str] = {}
+
+    def update_settings(self, *, cooldown_sec: int, allow_anonymous_fallback: bool) -> None:
+        """Applies runtime configuration updates without restarting the service."""
+        self.cooldown_sec = max(1, int(cooldown_sec))
+        self.allow_anonymous_fallback = bool(allow_anonymous_fallback)
+
+    def _serialize_entry_locked(self, entry: _CookieEntry, now_mono: float) -> dict[str, Any]:
+        remaining = 0
+        cooldown_until_ts: int | None = None
+        if entry.status == CookieStatus.COOLDOWN:
+            remaining = max(0, int(round(entry.cooldown_until_mono - now_mono)))
+            if entry.cooldown_until_wall > 0:
+                cooldown_until_ts = int(round(entry.cooldown_until_wall))
+
+        # Re-evaluate date expiry dynamically against current wall clock
+        netscape = dict(entry.netscape_meta) if entry.netscape_meta else _inspect_cookie_path(entry.path)
+        now_wall = int(time.time())
+        auth_exp = netscape.get("auth_token_expires_ts")
+        ct0_exp = netscape.get("ct0_expires_ts")
+        is_date_expired = bool(
+            (isinstance(auth_exp, int) and 0 < auth_exp < now_wall)
+            or (isinstance(ct0_exp, int) and 0 < ct0_exp < now_wall)
+        )
+        netscape["is_date_expired"] = is_date_expired
+        warnings = list(netscape.get("warnings") or [])
+        if is_date_expired and "AUTH_COOKIE_DATE_EXPIRED" not in warnings:
+            warnings.append("AUTH_COOKIE_DATE_EXPIRED")
+        elif not is_date_expired and "AUTH_COOKIE_DATE_EXPIRED" in warnings:
+            warnings.remove("AUTH_COOKIE_DATE_EXPIRED")
+        netscape["warnings"] = warnings
+
+        return {
+            "name": entry.name,
+            "size_bytes": entry.file_size_bytes,
+            "mtime_ts": int(entry.mtime_ns // 1_000_000_000),
+            "status": entry.status.value,
+            "cooldown_remaining_sec": remaining,
+            "cooldown_until_ts": cooldown_until_ts,
+            "stats": {
+                "success": entry.success_count,
+                "rate_limit": entry.rate_limit_count,
+                "auth_error": entry.auth_error_count,
+                "forbidden": entry.forbidden_count,
+            },
+            "last_used_ts": entry.last_used_ts,
+            "last_success_ts": entry.last_success_ts,
+            "last_error_ts": entry.last_error_ts,
+            "last_error_reason": entry.last_error_reason,
+            "netscape": netscape,
+        }
+
+    def _build_summary_locked(self, skipped: int | None = None) -> dict[str, int]:
+        active, cooldown, expired, total = self._count_status_locked()
+        return {
+            "active": active,
+            "cooldown": cooldown,
+            "expired": expired,
+            "skipped": skipped if skipped is not None else len(self._skipped_warnings),
+            "total": total,
+        }
+
+    async def get_summary(self) -> dict[str, int]:
+        """Synchronizes directory & cooldowns and returns live counts for Admin API."""
+        async with self._lock:
+            _, skipped = self._sync_files_locked(initial=False)
+            return self._build_summary_locked(skipped=skipped)
+
+    async def list_entries(self) -> dict[str, Any]:
+        """Returns full cookie pool listing (metadata only, never secrets) + skipped files + summary."""
+        async with self._lock:
+            _, skipped_count = self._sync_files_locked(initial=False)
+            now_mono = time.monotonic()
+            items = [
+                self._serialize_entry_locked(self._entries[name], now_mono)
+                for name in sorted(self._entries.keys())
+            ]
+            skipped_list = [
+                {"name": name, "reason": reason}
+                for name, reason in sorted(self._skipped_warnings.items())
+            ]
+            return {
+                "items": items,
+                "skipped": skipped_list,
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
+
+    async def save_cookie_file(
+        self,
+        filename: str,
+        content: str,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Validates and atomically writes a Netscape *.txt cookie file with chmod 640."""
+        safe_name = validate_cookie_filename(filename)
+
+        if not isinstance(content, str) or not content.strip():
+            raise CookieManagementError(
+                "COOKIE_EMPTY",
+                "Cookie file content cannot be empty.",
+                status_code=400,
+            )
+
+        if "\x00" in content:
+            raise CookieManagementError(
+                "INVALID_COOKIE_FORMAT",
+                "Cookie file must be plain UTF-8 text without binary NUL bytes.",
+                status_code=400,
+            )
+
+        normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized_content.endswith("\n"):
+            normalized_content += "\n"
+
+        encoded = normalized_content.encode("utf-8")
+        if len(encoded) > MAX_COOKIE_FILE_BYTES:
+            raise CookieManagementError(
+                "COOKIE_TOO_LARGE",
+                f"Cookie file exceeds maximum allowed size of {MAX_COOKIE_FILE_BYTES // 1024} KB.",
+                status_code=413,
+            )
+
+        netscape_info = inspect_netscape_cookies(normalized_content)
+        if netscape_info["total_cookies"] < 1:
+            raise CookieManagementError(
+                "INVALID_COOKIE_FORMAT",
+                "No valid Netscape cookie entries found (expected 7 tab-separated columns).",
+                status_code=400,
+            )
+
+        async with self._lock:
+            try:
+                self.cookies_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise CookieManagementError(
+                    "COOKIE_WRITE_FAILED",
+                    f"Cannot create cookies directory {self.cookies_dir}: {exc}",
+                    status_code=500,
+                ) from exc
+
+            target = (self.cookies_dir / safe_name).resolve()
+            if not target.is_relative_to(self.cookies_dir):
+                raise CookieManagementError(
+                    "INVALID_COOKIE_FILENAME",
+                    "Resolved cookie path escapes cookies directory.",
+                    status_code=400,
+                )
+
+            if target.exists() and not overwrite:
+                raise CookieManagementError(
+                    "COOKIE_ALREADY_EXISTS",
+                    f"Cookie file '{safe_name}' already exists. Enable overwrite to replace it.",
+                    status_code=409,
+                )
+
+            tmp_path = (self.cookies_dir / f".{safe_name}.tmp.{os.getpid()}").resolve()
+            try:
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(encoded)
+                        f.flush()
+                        os.fsync(f.fileno())
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                try:
+                    os.chmod(tmp_path, 0o640)
+                except OSError:
+                    pass
+                os.replace(tmp_path, target)
+                try:
+                    os.chmod(target, 0o640)
+                except OSError:
+                    pass
+            except OSError as exc:
+                tmp_path.unlink(missing_ok=True)
+                raise CookieManagementError(
+                    "COOKIE_WRITE_FAILED",
+                    f"Failed to write cookie file '{safe_name}': {exc}",
+                    status_code=500,
+                ) from exc
+
+            _, skipped_count = self._sync_files_locked(initial=False)
+            entry = self._entries.get(safe_name)
+            if entry is None:
+                raise CookieManagementError(
+                    "COOKIE_WRITE_FAILED",
+                    f"Saved '{safe_name}', but it could not be loaded into CookiePool (check permissions).",
+                    status_code=500,
+                )
+
+            # Force fresh ACTIVE state on explicit upload/overwrite
+            entry.status = CookieStatus.ACTIVE
+            entry.cooldown_until_mono = 0.0
+            entry.cooldown_until_wall = 0.0
+            entry.last_error_reason = ""
+            entry.netscape_meta = netscape_info
+
+            logger.info(
+                "Admin saved cookie file %s (%d bytes, %d X cookies, overwrite=%s).",
+                safe_name,
+                len(encoded),
+                netscape_info["x_cookies"],
+                overwrite,
+            )
+
+            now_mono = time.monotonic()
+            return {
+                "item": self._serialize_entry_locked(entry, now_mono),
+                "warnings": list(netscape_info["warnings"]),
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
+
+    async def delete_cookie_file(self, filename: str) -> dict[str, Any]:
+        """Safely deletes a cookie file from COOKIES_DIR and updates pool immediately."""
+        safe_name = validate_cookie_filename(filename)
+
+        async with self._lock:
+            target = (self.cookies_dir / safe_name).resolve()
+            if not target.is_relative_to(self.cookies_dir):
+                raise CookieManagementError(
+                    "INVALID_COOKIE_FILENAME",
+                    "Resolved cookie path escapes cookies directory.",
+                    status_code=400,
+                )
+
+            if not target.exists():
+                self._entries.pop(safe_name, None)
+                raise CookieManagementError(
+                    "COOKIE_NOT_FOUND",
+                    f"Cookie file '{safe_name}' was not found.",
+                    status_code=404,
+                )
+
+            try:
+                target.unlink()
+            except OSError as exc:
+                raise CookieManagementError(
+                    "COOKIE_DELETE_FAILED",
+                    f"Could not delete cookie file '{safe_name}': {exc}",
+                    status_code=500,
+                ) from exc
+
+            _, skipped_count = self._sync_files_locked(initial=False)
+            logger.info("Admin deleted cookie file %s from pool.", safe_name)
+            return {
+                "deleted": safe_name,
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
+
+    async def reset_cookie_status(self, filename: str) -> dict[str, Any]:
+        """Manually resets a COOLDOWN or EXPIRED cookie file back to ACTIVE."""
+        safe_name = validate_cookie_filename(filename)
+
+        async with self._lock:
+            _, skipped_count = self._sync_files_locked(initial=False)
+            entry = self._entries.get(safe_name)
+            if entry is None:
+                raise CookieManagementError(
+                    "COOKIE_NOT_FOUND",
+                    f"Cookie file '{safe_name}' was not found in active pool.",
+                    status_code=404,
+                )
+
+            prev = entry.status
+            entry.status = CookieStatus.ACTIVE
+            entry.cooldown_until_mono = 0.0
+            entry.cooldown_until_wall = 0.0
+            entry.last_error_reason = ""
+            logger.info("Admin reset cookie %s status: %s -> ACTIVE.", safe_name, prev.value)
+            now_mono = time.monotonic()
+            return {
+                "item": self._serialize_entry_locked(entry, now_mono),
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
+
+    async def resolve_cookie_file(self, filename: str) -> Path:
+        """Resolves a validated existing cookie file path for isolated testing."""
+        safe_name = validate_cookie_filename(filename)
+
+        async with self._lock:
+            self._sync_files_locked(initial=False)
+            entry = self._entries.get(safe_name)
+            if entry is None or not entry.path.is_file():
+                raise CookieManagementError(
+                    "COOKIE_NOT_FOUND",
+                    f"Cookie file '{safe_name}' was not found or is unreadable.",
+                    status_code=404,
+                )
+            return entry.path
+
+    async def apply_test_outcome(
+        self,
+        filename: str,
+        outcome: str,
+        *,
+        reason: str = "",
+        wait_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Optionally updates pool status based on an interactive single-cookie probe result."""
+        safe_name = validate_cookie_filename(filename)
+        async with self._lock:
+            _, skipped_count = self._sync_files_locked(initial=False)
+            entry = self._entries.get(safe_name)
+            if entry is None:
+                raise CookieManagementError(
+                    "COOKIE_NOT_FOUND",
+                    f"Cookie file '{safe_name}' was not found in pool.",
+                    status_code=404,
+                )
+
+            now_wall = int(time.time())
+            now_mono = time.monotonic()
+            entry.last_used_ts = now_wall
+
+            if outcome == "ok":
+                entry.status = CookieStatus.ACTIVE
+                entry.cooldown_until_mono = 0.0
+                entry.cooldown_until_wall = 0.0
+                entry.success_count += 1
+                entry.last_success_ts = now_wall
+                entry.last_error_reason = ""
+                logger.info("Cookie test applied: %s -> ACTIVE.", safe_name)
+            elif outcome == "rate_limit":
+                duration = max(1, int(wait_seconds)) if wait_seconds is not None else self.cooldown_sec
+                entry.status = CookieStatus.COOLDOWN
+                entry.cooldown_until_mono = now_mono + duration
+                entry.cooldown_until_wall = time.time() + duration
+                entry.rate_limit_count += 1
+                entry.last_error_ts = now_wall
+                entry.last_error_reason = (reason or "HTTP 429 (manual test)")[:200]
+                logger.warning("Cookie test applied: %s -> COOLDOWN (%ds).", safe_name, duration)
+            elif outcome == "auth_expired":
+                entry.status = CookieStatus.EXPIRED
+                entry.cooldown_until_mono = 0.0
+                entry.cooldown_until_wall = 0.0
+                entry.auth_error_count += 1
+                entry.last_error_ts = now_wall
+                entry.last_error_reason = (reason or "HTTP 401 (manual test)")[:200]
+                logger.error("Cookie test applied: %s -> EXPIRED.", safe_name)
+            elif outcome == "forbidden":
+                # Keep pool status intact (single-post 403 may be a protected/private tweet)
+                entry.forbidden_count += 1
+                entry.last_error_ts = now_wall
+                entry.last_error_reason = (reason or "HTTP 403 (manual test)")[:200]
+
+            return {
+                "item": self._serialize_entry_locked(entry, time.monotonic()),
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
+
+    async def get_entry_snapshot(self, filename: str) -> dict[str, Any]:
+        safe_name = validate_cookie_filename(filename)
+        async with self._lock:
+            _, skipped_count = self._sync_files_locked(initial=False)
+            entry = self._entries.get(safe_name)
+            if entry is None:
+                raise CookieManagementError(
+                    "COOKIE_NOT_FOUND",
+                    f"Cookie file '{safe_name}' was not found in pool.",
+                    status_code=404,
+                )
+            return {
+                "item": self._serialize_entry_locked(entry, time.monotonic()),
+                "summary": self._build_summary_locked(skipped=skipped_count),
+            }
 
     def initialize(self) -> None:
         """Runs safe legacy migration and initial directory scan synchronously at startup."""
@@ -411,7 +951,7 @@ class CookiePool:
             )
             return len(self._entries), 0
 
-        discovered: dict[str, tuple[Path, int]] = {}
+        discovered: dict[str, tuple[Path, int, int]] = {}
         current_skipped: dict[str, str] = {}
         skipped_count = 0
 
@@ -452,7 +992,7 @@ class CookiePool:
                         logger.warning("Skipping cookie file %s: %s.", path, reason)
                     continue
 
-                discovered[name] = (path.resolve(), st.st_mtime_ns)
+                discovered[name] = (path.resolve(), st.st_mtime_ns, st.st_size)
             except OSError as exc:
                 skipped_count += 1
                 reason = f"oserror:{exc.errno}"
@@ -467,7 +1007,6 @@ class CookiePool:
 
         self._skipped_warnings = current_skipped
 
-        # Remove deleted or now-unreadable files
         removed_names = [name for name in self._entries if name not in discovered]
         for name in removed_names:
             self._entries.pop(name, None)
@@ -480,15 +1019,16 @@ class CookiePool:
                     total,
                 )
 
-        # Add new files and detect mtime updates on existing files
-        for name, (resolved_path, mtime_ns) in discovered.items():
+        for name, (resolved_path, mtime_ns, size_bytes) in discovered.items():
             existing = self._entries.get(name)
             if existing is None:
                 self._entries[name] = _CookieEntry(
                     path=resolved_path,
                     name=name,
                     mtime_ns=mtime_ns,
+                    file_size_bytes=size_bytes,
                     status=CookieStatus.ACTIVE,
+                    netscape_meta=_inspect_cookie_path(resolved_path),
                 )
                 if not initial:
                     active, _, _, total = self._count_status_locked()
@@ -500,13 +1040,16 @@ class CookiePool:
                     )
             else:
                 existing.path = resolved_path
-                if mtime_ns != existing.mtime_ns:
+                if mtime_ns != existing.mtime_ns or size_bytes != existing.file_size_bytes:
                     prev_status = existing.status
                     existing.mtime_ns = mtime_ns
+                    existing.file_size_bytes = size_bytes
+                    existing.netscape_meta = _inspect_cookie_path(resolved_path)
                     if prev_status in (CookieStatus.EXPIRED, CookieStatus.COOLDOWN):
                         existing.status = CookieStatus.ACTIVE
                         existing.cooldown_until_mono = 0.0
                         existing.cooldown_until_wall = 0.0
+                        existing.last_error_reason = ""
                         active, _, _, total = self._count_status_locked()
                         logger.info(
                             "Hot-reload: cookie file %s modified on disk (%s -> ACTIVE) [active: %d/%d]",
@@ -533,14 +1076,6 @@ class CookiePool:
         allow_anonymous: bool = True,
         context_label: str = "",
     ) -> CookieLease | None:
-        """
-        Selects the next ACTIVE cookie file via Round-Robin.
-        - Waits if all non-excluded working files are on COOLDOWN (when wait_on_cooldown=True).
-        - If all files are EXPIRED or pool is empty:
-          * returns anonymous CookieLease if allow_anonymous_fallback=True and allow_anonymous=True
-          * raises NoValidCookiesError if allow_anonymous_fallback=False
-        - Returns None when wait_on_cooldown=False and no non-excluded ACTIVE file is available.
-        """
         excluded_resolved = {p.resolve() for p in (exclude or set())}
         logged_cooldown_wait = False
 
@@ -622,6 +1157,30 @@ class CookiePool:
             else:
                 await asyncio.sleep(0.05)
 
+    async def report_success(self, path: Path) -> None:
+        resolved = path.resolve()
+        async with self._lock:
+            entry = self._find_by_path_locked(resolved)
+            if entry is None:
+                return
+            now_ts = int(time.time())
+            entry.success_count += 1
+            entry.last_used_ts = now_ts
+            entry.last_success_ts = now_ts
+            entry.last_error_reason = ""
+
+    async def report_forbidden_attempt(self, path: Path, reason: str = "HTTP 403") -> None:
+        resolved = path.resolve()
+        async with self._lock:
+            entry = self._find_by_path_locked(resolved)
+            if entry is None:
+                return
+            now_ts = int(time.time())
+            entry.forbidden_count += 1
+            entry.last_used_ts = now_ts
+            entry.last_error_ts = now_ts
+            entry.last_error_reason = reason[:200]
+
     async def report_rate_limit(
         self,
         path: Path,
@@ -640,6 +1199,10 @@ class CookiePool:
             entry.status = CookieStatus.COOLDOWN
             entry.cooldown_until_mono = now_mono + duration
             entry.cooldown_until_wall = now_wall + duration
+            entry.rate_limit_count += 1
+            entry.last_used_ts = int(now_wall)
+            entry.last_error_ts = int(now_wall)
+            entry.last_error_reason = reason[:200]
             active, _, _, total = self._count_status_locked()
             logger.warning(
                 "Cookie %s -> COOLDOWN for %ds (until %s) | reason: %s [active: %d/%d]",
@@ -657,9 +1220,14 @@ class CookiePool:
             entry = self._find_by_path_locked(resolved)
             if entry is None:
                 return
+            now_ts = int(time.time())
             entry.status = CookieStatus.EXPIRED
             entry.cooldown_until_mono = 0.0
             entry.cooldown_until_wall = 0.0
+            entry.auth_error_count += 1
+            entry.last_used_ts = now_ts
+            entry.last_error_ts = now_ts
+            entry.last_error_reason = reason[:200]
             active, _, _, total = self._count_status_locked()
             logger.error(
                 "Cookie %s -> EXPIRED (excluded until file is updated on disk) | reason: %s [active: %d/%d]",
@@ -670,10 +1238,10 @@ class CookiePool:
             )
 
     async def confirm_403_expired(self, paths: list[Path], succeeded_with: Path) -> None:
-        """Marks files that returned 403 as EXPIRED after another active account succeeded on the same post."""
         if not paths:
             return
         succeeded_name = succeeded_with.name
+        now_ts = int(time.time())
         async with self._lock:
             for path in paths:
                 entry = self._find_by_path_locked(path.resolve())
@@ -682,6 +1250,9 @@ class CookiePool:
                 entry.status = CookieStatus.EXPIRED
                 entry.cooldown_until_mono = 0.0
                 entry.cooldown_until_wall = 0.0
+                entry.auth_error_count += 1
+                entry.last_error_ts = now_ts
+                entry.last_error_reason = f"HTTP 403 while {succeeded_name} succeeded on same post"
                 active, _, _, total = self._count_status_locked()
                 logger.error(
                     "Cookie %s -> EXPIRED (returned HTTP 403 while %s succeeded on the same post) [active: %d/%d]",
@@ -703,11 +1274,6 @@ class CookiePool:
         *,
         context_label: str = "",
     ) -> T:
-        """
-        Executes an async operation with automatic Round-Robin cookie selection,
-        429 cooldown rotation, 401 expiry handling, 403 cross-account verification,
-        cooldown waiting, and optional anonymous fallback.
-        """
         suspected_403: list[Path] = []
         excluded_paths: set[Path] = set()
         anonymous_tried = False
@@ -741,8 +1307,10 @@ class CookiePool:
             outcome = await operation(lease.path)
 
             if outcome.ok:
-                if suspected_403 and lease.path is not None:
-                    await self.confirm_403_expired(suspected_403, succeeded_with=lease.path)
+                if not lease.anonymous and lease.path is not None:
+                    await self.report_success(lease.path)
+                    if suspected_403:
+                        await self.confirm_403_expired(suspected_403, succeeded_with=lease.path)
                 return outcome.value  # type: ignore[return-value]
 
             if lease.anonymous:
@@ -771,6 +1339,10 @@ class CookiePool:
                 if lease.path not in suspected_403:
                     suspected_403.append(lease.path)
                 excluded_paths.add(lease.path)
+                await self.report_forbidden_attempt(
+                    lease.path,
+                    reason=outcome.error_message or "HTTP 403 Forbidden",
+                )
                 logger.warning(
                     "Cookie %s returned HTTP 403 for %s — trying next active account before marking EXPIRED.",
                     lease.name,
