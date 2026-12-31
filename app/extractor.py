@@ -3,15 +3,29 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import re
 import shutil
 import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import aiohttp
 
 from app.config import Config
+from app.cookies import (
+    AttemptOutcome,
+    CookieErrorKind,
+    CookieForbiddenPostError,
+    CookieOperationError,
+    CookiePool,
+    NoValidCookiesError,
+    classify_cookie_error,
+    parse_ratelimit_wait_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +45,44 @@ MEDIA_EXTENSIONS = {
     ".mp4", ".webm", ".mov", ".m4v", ".mkv",
 }
 
+CONTENT_TYPE_EXT_MAP: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/avif": ".avif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/x-matroska": ".mkv",
+}
+
+REJECTED_CONTENT_TYPE_SUBSTRINGS = (
+    "mpegurl",
+    "dash+xml",
+    "text/html",
+    "application/json",
+    "text/plain",
+)
+
+CDN_CHUNK_SIZE = 64 * 1024
+CDN_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 
 class ExtractionError(RuntimeError):
     """Raised when media cannot be extracted from an X post."""
+
+
+class _CDNDownloadError(RuntimeError):
+    """Internal error signaling that direct CDN download failed and yt-dlp fallback should run."""
 
 
 @dataclass
@@ -194,6 +243,92 @@ def _parse_gallery_dl_meta(meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_direct_cdn_url(url: str) -> bool:
+    if not url:
+        return False
+    cleaned = url.strip()
+    lower = cleaned.lower()
+    if lower.startswith("ytdl:"):
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    path_lower = parsed.path.lower()
+    if path_lower.endswith((".m3u8", ".mpd")) or ".m3u8" in path_lower:
+        return False
+    return True
+
+
+def _normalize_ext(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    ext = "." + raw.strip().lstrip(".").lower()
+    if ext == ".jpeg":
+        ext = ".jpg"
+    return ext if ext in MEDIA_EXTENSIONS else None
+
+
+def _resolve_media_extension(
+    item: dict[str, Any],
+    url: str,
+    content_type: str | None,
+) -> str | None:
+    ct_base = ""
+    if content_type:
+        ct_base = content_type.split(";", 1)[0].strip().lower()
+        if any(bad in ct_base for bad in REJECTED_CONTENT_TYPE_SUBSTRINGS):
+            return None
+
+    # 1. gallery-dl metadata extension
+    ext = _normalize_ext(str(item.get("extension") or ""))
+    if ext:
+        return ext
+
+    # 2. Query parameter ?format=... (standard on pbs.twimg.com)
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    fmt_vals = qs.get("format")
+    if fmt_vals:
+        ext = _normalize_ext(fmt_vals[0])
+        if ext:
+            return ext
+
+    # 3. HTTP Content-Type header
+    if ct_base:
+        if ct_base in CONTENT_TYPE_EXT_MAP:
+            return CONTENT_TYPE_EXT_MAP[ct_base]
+        guessed = mimetypes.guess_extension(ct_base)
+        ext = _normalize_ext(guessed)
+        if ext:
+            return ext
+
+    # 4. URL path suffix
+    ext = _normalize_ext(PurePosixPath(parsed.path).suffix)
+    if ext:
+        return ext
+
+    return None
+
+
+def _is_gif_media_item(item: dict[str, Any], ext: str) -> bool:
+    if ext.lower() == ".gif":
+        return True
+    media_url = str(item.get("_media_url") or "").lower()
+    item_type = str(item.get("type") or "").lower()
+    return "tweet_video" in media_url or item_type == "animated_gif"
+
+
+def _clear_directory(directory: Path) -> None:
+    for entry in directory.iterdir():
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 async def _run_subprocess(
     cmd: list[str],
     timeout: float = 180.0,
@@ -217,54 +352,39 @@ async def _run_subprocess(
     )
 
 
-def _gallery_dl_base_cmd(config: Config) -> list[str]:
+def _gallery_dl_probe_cmd(url: str, config: Config, cookie_path: Path | None) -> list[str]:
     cmd = [sys.executable, "-m", "gallery_dl", "--no-mtime"]
     proxy = _proxy_for_cli(config.proxy_url)
     if proxy:
         cmd.extend(["--proxy", proxy])
-    if config.cookies_file.is_file() and config.cookies_file.stat().st_size > 0:
-        cmd.extend(["--cookies", str(config.cookies_file)])
+    if cookie_path is not None:
+        cmd.extend(["--cookies", str(cookie_path)])
+    cmd.extend([
+        "-j",
+        "-o", "extractor.twitter.quoted=true",
+        "-o", "extractor.twitter.text-tweets=true",
+        "-o", "extractor.twitter.retweets=true",
+        "-o", "extractor.twitter.videos=true",
+        "-o", "extractor.twitter.ratelimit=abort",
+        url,
+    ])
     return cmd
 
 
-async def _probe_with_gallery_dl(
-    url: str,
-    config: Config,
+def _parse_gallery_dl_payload(
+    payload: list[Any],
 ) -> tuple[
     dict[str, Any] | None,
     list[dict[str, Any]],
     dict[str, Any] | None,
     list[dict[str, Any]],
 ]:
-    """
-    Runs gallery-dl in JSON dump mode with quoted=true & text-tweets=true,
-    separating main tweet metadata/media from quoted tweet metadata/media.
-    """
-    cmd = _gallery_dl_base_cmd(config) + [
-        "-j",
-        "-o", "extractor.twitter.quoted=true",
-        "-o", "extractor.twitter.text-tweets=true",
-        "-o", "extractor.twitter.retweets=true",
-        url,
-    ]
-    code, stdout, stderr = await _run_subprocess(cmd, timeout=90.0)
-    if code != 0 or not stdout.strip():
-        logger.warning("gallery-dl probe failed (rc=%d) for %s: %s", code, url, stderr.strip()[:300])
-        return None, [], None, []
-
-    try:
-        payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        logger.warning("gallery-dl returned invalid JSON for %s: %s", url, exc)
-        return None, [], None, []
-
-    if not isinstance(payload, list):
-        return None, [], None, []
-
     main_meta: dict[str, Any] | None = None
     main_media: list[dict[str, Any]] = []
     quoted_meta: dict[str, Any] | None = None
     quoted_media: list[dict[str, Any]] = []
+    seen_main_urls: set[str] = set()
+    seen_quoted_urls: set[str] = set()
 
     for entry in payload:
         if not isinstance(entry, list) or len(entry) < 2:
@@ -278,19 +398,202 @@ async def _probe_with_gallery_dl(
             elif main_meta is None:
                 main_meta = meta_dict
         elif tag == 3 and len(entry) >= 3 and isinstance(entry[2], dict):
-            item_url = str(entry[1] or "")
+            item_url = str(entry[1] or "").strip()
             item_meta = dict(entry[2])
             item_meta["_media_url"] = item_url
             if item_meta.get("quote_id"):
-                quoted_media.append(item_meta)
+                if not item_url or item_url not in seen_quoted_urls:
+                    if item_url:
+                        seen_quoted_urls.add(item_url)
+                    quoted_media.append(item_meta)
                 if quoted_meta is None:
                     quoted_meta = item_meta
             else:
-                main_media.append(item_meta)
+                if not item_url or item_url not in seen_main_urls:
+                    if item_url:
+                        seen_main_urls.add(item_url)
+                    main_media.append(item_meta)
                 if main_meta is None:
                     main_meta = item_meta
 
     return main_meta, main_media, quoted_meta, quoted_media
+
+
+async def _probe_with_gallery_dl(
+    url: str,
+    config: Config,
+    cookie_pool: CookiePool,
+) -> tuple[
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+]:
+    """
+    Executes a single gallery-dl -j call via CookiePool with automatic rotation on 429/401/403.
+    Extracts main & quoted tweet metadata, stats, GIF hints, and direct CDN media URLs.
+    """
+    async def _attempt(
+        cookie_path: Path | None,
+    ) -> AttemptOutcome[
+        tuple[
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+        ]
+    ]:
+        cmd = _gallery_dl_probe_cmd(url, config, cookie_path)
+        try:
+            code, stdout, stderr = await _run_subprocess(cmd, timeout=90.0)
+        except ExtractionError as exc:
+            return AttemptOutcome(ok=False, error_kind=CookieErrorKind.NONE, error_message=str(exc))
+
+        stderr_clean = stderr.strip()
+        stderr_kind = classify_cookie_error(stderr_clean)
+
+        parsed_payload: list[Any] | None = None
+        if stdout.strip():
+            try:
+                raw = json.loads(stdout)
+                if isinstance(raw, list):
+                    parsed_payload = raw
+            except json.JSONDecodeError:
+                parsed_payload = None
+
+        if parsed_payload is not None:
+            main_meta, main_media, quoted_meta, quoted_media = _parse_gallery_dl_payload(parsed_payload)
+            has_useful_data = bool(main_meta or main_media or quoted_meta or quoted_media)
+            if code == 0 and has_useful_data:
+                return AttemptOutcome(ok=True, value=(main_meta, main_media, quoted_meta, quoted_media))
+
+            if stderr_kind != CookieErrorKind.NONE:
+                retry_after = (
+                    parse_ratelimit_wait_seconds(stderr_clean, config.cookie_cooldown_sec)
+                    if stderr_kind == CookieErrorKind.RATE_LIMIT
+                    else None
+                )
+                return AttemptOutcome(
+                    ok=False,
+                    error_kind=stderr_kind,
+                    error_message=stderr_clean[:300] or f"gallery-dl exited with rc={code}",
+                    retry_after_sec=retry_after,
+                )
+
+            if has_useful_data:
+                return AttemptOutcome(ok=True, value=(main_meta, main_media, quoted_meta, quoted_media))
+
+            if code == 0:
+                return AttemptOutcome(ok=True, value=(None, [], None, []))
+
+        error_text = stderr_clean or stdout.strip()
+        err_kind = stderr_kind if stderr_kind != CookieErrorKind.NONE else classify_cookie_error(error_text)
+        retry_after = (
+            parse_ratelimit_wait_seconds(error_text, config.cookie_cooldown_sec)
+            if err_kind == CookieErrorKind.RATE_LIMIT
+            else None
+        )
+        return AttemptOutcome(
+            ok=False,
+            error_kind=err_kind,
+            error_message=error_text[:300] or f"gallery-dl probe failed (rc={code})",
+            retry_after_sec=retry_after,
+        )
+
+    return await cookie_pool.execute(_attempt, context_label=f"gallery-dl {url}")
+
+
+def _create_cdn_session(config: Config) -> tuple[aiohttp.ClientSession, str | None]:
+    connector: aiohttp.BaseConnector | None = None
+    http_proxy: str | None = None
+
+    if config.proxy_url:
+        if config.proxy_url.lower().startswith(("socks4://", "socks5://", "socks5h://")):
+            from aiohttp_socks import ProxyConnector
+
+            normalized = config.proxy_url.replace("socks5h://", "socks5://", 1)
+            connector = ProxyConnector.from_url(normalized, rdns=True)
+        else:
+            http_proxy = config.proxy_url
+
+    timeout = aiohttp.ClientTimeout(total=180, connect=30, sock_read=60)
+    session = aiohttp.ClientSession(
+        connector=connector,
+        timeout=timeout,
+        headers={
+            "User-Agent": CDN_USER_AGENT,
+            "Referer": "https://x.com/",
+            "Accept": "*/*",
+        },
+    )
+    return session, http_proxy
+
+
+async def _download_media_from_cdn(
+    media_items: list[dict[str, Any]],
+    staging_dir: Path,
+    config: Config,
+) -> tuple[list[Path], set[str]]:
+    """
+    Streams selected direct CDN media URLs straight to disk in staging_dir via aiohttp
+    (with remote-DNS SOCKS5 proxy support when configured) to keep RAM usage minimal.
+    """
+    if not media_items:
+        raise _CDNDownloadError("No media items to download from CDN.")
+
+    for item in media_items:
+        media_url = str(item.get("_media_url") or "").strip()
+        if not _is_direct_cdn_url(media_url):
+            raise _CDNDownloadError(f"Non-direct or streaming media URL encountered: {media_url[:120]}")
+
+    session, http_proxy = _create_cdn_session(config)
+    downloaded_files: list[Path] = []
+    gif_filenames: set[str] = set()
+
+    try:
+        async with session:
+            for idx, item in enumerate(media_items, start=1):
+                media_url = str(item.get("_media_url") or "").strip()
+                req_kwargs: dict[str, Any] = {"allow_redirects": True}
+                if http_proxy:
+                    req_kwargs["proxy"] = http_proxy
+
+                try:
+                    async with session.get(media_url, **req_kwargs) as resp:
+                        if resp.status != 200:
+                            raise _CDNDownloadError(
+                                f"CDN returned HTTP {resp.status} for {media_url[:120]}"
+                            )
+
+                        ext = _resolve_media_extension(item, media_url, resp.headers.get("Content-Type"))
+                        if not ext:
+                            raise _CDNDownloadError(
+                                f"Could not determine valid media extension "
+                                f"(Content-Type={resp.headers.get('Content-Type')}) for {media_url[:120]}"
+                            )
+
+                        dest_path = staging_dir / f"{idx:02d}_cdn{ext}"
+                        bytes_written = 0
+                        with dest_path.open("wb") as out_file:
+                            async for chunk in resp.content.iter_chunked(CDN_CHUNK_SIZE):
+                                if chunk:
+                                    out_file.write(chunk)
+                                    bytes_written += len(chunk)
+
+                        if bytes_written <= 0 or not dest_path.is_file() or dest_path.stat().st_size <= 0:
+                            dest_path.unlink(missing_ok=True)
+                            raise _CDNDownloadError(f"Empty file received from CDN for {media_url[:120]}")
+
+                        downloaded_files.append(dest_path)
+                        if _is_gif_media_item(item, ext):
+                            gif_filenames.add(dest_path.name)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                    raise _CDNDownloadError(f"CDN download failed for {media_url[:120]}: {exc}") from exc
+
+        return downloaded_files, gif_filenames
+    except Exception:
+        _clear_directory(staging_dir)
+        raise
 
 
 def _collect_media_files(directory: Path) -> list[Path]:
@@ -300,105 +603,93 @@ def _collect_media_files(directory: Path) -> list[Path]:
     ]
 
 
-async def _download_with_gallery_dl(
-    url: str,
-    download_dir: Path,
-    config: Config,
-) -> list[Path]:
-    cmd = _gallery_dl_base_cmd(config) + [
-        "-D", str(download_dir),
-        "-o", "extractor.twitter.quoted=false",
-        "-o", "extractor.twitter.text-tweets=false",
-        "-o", "extractor.twitter.retweets=true",
-        "-o", "extractor.twitter.videos=true",
-        "-o", "filename={num:>02}_{filename}.{extension}",
-        url,
-    ]
-    code, _, stderr = await _run_subprocess(cmd, timeout=240.0)
-    files = _collect_media_files(download_dir)
-    if code != 0 and not files:
-        raise ExtractionError(f"gallery-dl failed (rc={code}): {stderr.strip()[:300]}")
-    return files
-
-
 async def _download_with_yt_dlp(
     url: str,
     download_dir: Path,
     config: Config,
+    cookie_pool: CookiePool,
 ) -> tuple[list[Path], dict[str, Any]]:
-    """Fallback extractor via yt-dlp when gallery-dl fails or yields no files."""
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--no-warnings",
-        "--no-mtime",
-        "--write-info-json",
-        "-f", "bv*+ba/b",
-        "--merge-output-format", "mp4",
-        "-o", str(download_dir / "%(playlist_index|01)02d_%(id)s.%(ext)s"),
-    ]
-    proxy = _proxy_for_cli(config.proxy_url)
-    if proxy:
-        cmd.extend(["--proxy", proxy])
-    if config.cookies_file.is_file() and config.cookies_file.stat().st_size > 0:
-        cmd.extend(["--cookies", str(config.cookies_file)])
-    cmd.append(url)
+    """Fallback extractor via yt-dlp using the shared CookiePool for 429/401/403 rotation."""
+    async def _attempt(cookie_path: Path | None) -> AttemptOutcome[tuple[list[Path], dict[str, Any]]]:
+        _clear_directory(download_dir)
 
-    code, _, stderr = await _run_subprocess(cmd, timeout=240.0)
-    files = _collect_media_files(download_dir)
-    if code != 0 and not files:
-        raise ExtractionError(f"yt-dlp fallback failed (rc={code}): {stderr.strip()[:300]}")
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--no-warnings",
+            "--no-mtime",
+            "--write-info-json",
+            "-f", "bv*+ba/b",
+            "--merge-output-format", "mp4",
+            "-o", str(download_dir / "%(playlist_index|01)02d_%(id)s.%(ext)s"),
+        ]
+        proxy = _proxy_for_cli(config.proxy_url)
+        if proxy:
+            cmd.extend(["--proxy", proxy])
+        if cookie_path is not None:
+            cmd.extend(["--cookies", str(cookie_path)])
+        cmd.append(url)
 
-    info_data: dict[str, Any] = {}
-    info_files = sorted(download_dir.glob("*.info.json"))
-    if info_files:
         try:
-            with info_files[0].open("r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                info_data = loaded
-        except (OSError, json.JSONDecodeError):
-            pass
-        for info_file in info_files:
-            info_file.unlink(missing_ok=True)
+            code, stdout, stderr = await _run_subprocess(cmd, timeout=240.0)
+        except ExtractionError as exc:
+            return AttemptOutcome(ok=False, error_kind=CookieErrorKind.NONE, error_message=str(exc))
 
-    return files, info_data
+        files = _collect_media_files(download_dir)
+        if code != 0 and not files:
+            err_text = stderr.strip() or stdout.strip()
+            err_kind = classify_cookie_error(err_text)
+            retry_after = (
+                parse_ratelimit_wait_seconds(err_text, config.cookie_cooldown_sec)
+                if err_kind == CookieErrorKind.RATE_LIMIT
+                else None
+            )
+            return AttemptOutcome(
+                ok=False,
+                error_kind=err_kind,
+                error_message=err_text[:300] or f"yt-dlp failed (rc={code})",
+                retry_after_sec=retry_after,
+            )
 
+        info_data: dict[str, Any] = {}
+        info_files = sorted(download_dir.glob("*.info.json"))
+        if info_files:
+            try:
+                with info_files[0].open("r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    info_data = loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+            for info_file in info_files:
+                info_file.unlink(missing_ok=True)
 
-def _detect_gif_filenames(
-    downloaded_files: list[Path],
-    media_items: list[dict[str, Any]],
-) -> set[str]:
-    """Identifies X animated GIFs (delivered as muted MP4 from tweet_video) by index prefix."""
-    gif_prefixes: set[str] = set()
-    for idx, item in enumerate(media_items, start=1):
-        media_url = str(item.get("_media_url") or "").lower()
-        item_type = str(item.get("type") or "").lower()
-        if "tweet_video" in media_url or item_type == "animated_gif":
-            num = _safe_int(item.get("num")) or idx
-            gif_prefixes.add(f"{num:02d}_")
+        return AttemptOutcome(ok=True, value=(files, info_data))
 
-    gif_names: set[str] = set()
-    for fpath in downloaded_files:
-        if fpath.suffix.lower() == ".gif":
-            gif_names.add(fpath.name)
-            continue
-        if any(fpath.name.startswith(prefix) for prefix in gif_prefixes):
-            gif_names.add(fpath.name)
-    return gif_names
+    return await cookie_pool.execute(_attempt, context_label=f"yt-dlp {url}")
 
 
 async def extract_post(
     raw_url: str,
     target_dir: Path,
     config: Config,
+    cookie_pool: CookiePool | None = None,
 ) -> ExtractedPost:
     """
-    Downloads media from an X post into target_dir and collects full post metadata & stats.
-    Implements TZ 4.2 Quote Tweet rules:
-      1. If the main tweet has its own media -> download only those.
-      2. If the main tweet has no media, but quotes another tweet -> download media from the quoted tweet
-         and preserve both main post metadata and quoted author attribution.
+    Extracts metadata and media from an X post in a single X API request:
+      1. Single `gallery-dl -j` probe via CookiePool (with ratelimit=abort & Round-Robin rotation).
+      2. Direct streaming download of selected CDN URLs via aiohttp (preserving Quote Tweet rules).
+      3. Automatic fallback to `yt-dlp` (also via CookiePool) for streaming/unsupported URLs or CDN errors.
     """
+    pool = cookie_pool
+    if pool is None:
+        pool = CookiePool(
+            cookies_dir=config.cookies_dir,
+            cooldown_sec=config.cookie_cooldown_sec,
+            allow_anonymous_fallback=config.allow_anonymous_fallback,
+            legacy_cookies_file=config.legacy_cookies_file,
+        )
+        pool.initialize()
+
     canonical_url = normalize_x_url(raw_url)
     match = X_URL_REGEX.search(canonical_url)
     fallback_tweet_id = match.group("tweet_id") if match else "unknown"
@@ -411,9 +702,24 @@ async def extract_post(
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        main_raw_meta, main_media_items, quoted_raw_meta, quoted_media_items = (
-            await _probe_with_gallery_dl(canonical_url, config)
-        )
+        main_raw_meta: dict[str, Any] | None = None
+        main_media_items: list[dict[str, Any]] = []
+        quoted_raw_meta: dict[str, Any] | None = None
+        quoted_media_items: list[dict[str, Any]] = []
+        gallery_err: Exception | None = None
+
+        try:
+            main_raw_meta, main_media_items, quoted_raw_meta, quoted_media_items = (
+                await _probe_with_gallery_dl(canonical_url, config, pool)
+            )
+        except NoValidCookiesError as exc:
+            raise ExtractionError(str(exc)) from exc
+        except CookieForbiddenPostError as exc:
+            raise ExtractionError(str(exc)) from exc
+        except CookieOperationError as exc:
+            gallery_err = exc
+            logger.warning("gallery-dl probe failed for %s: %s", canonical_url, exc)
+
         parsed_main = _parse_gallery_dl_meta(main_raw_meta) if main_raw_meta else {
             "tweet_id": fallback_tweet_id,
             "author_name": fallback_handle or "Unknown",
@@ -429,7 +735,7 @@ async def extract_post(
         active_media_items = main_media_items
         download_target_url = canonical_url
 
-        # Quote Tweet logic: fetch quoted media ONLY when the main tweet has zero media of its own
+        # Quote Tweet logic: use quoted media ONLY when main tweet has zero media of its own
         if not main_media_items and quoted_media_items:
             parsed_quote = _parse_gallery_dl_meta(quoted_raw_meta or quoted_media_items[0])
             q_id = parsed_quote["tweet_id"]
@@ -443,21 +749,25 @@ async def extract_post(
                 active_media_items = quoted_media_items
 
         downloaded_files: list[Path] = []
+        gif_filenames: set[str] = set()
         extractor_used = "gallery-dl"
-        gallery_err: Exception | None = None
 
-        if active_media_items or main_raw_meta is None:
+        if active_media_items:
             try:
-                downloaded_files = await _download_with_gallery_dl(
-                    download_target_url,
+                downloaded_files, gif_filenames = await _download_media_from_cdn(
+                    active_media_items,
                     staging_dir,
                     config,
                 )
-            except ExtractionError as exc:
+            except _CDNDownloadError as exc:
                 gallery_err = exc
-                logger.warning("gallery-dl download failed for %s: %s", download_target_url, exc)
+                logger.warning(
+                    "Direct CDN download failed for %s: %s — falling back to yt-dlp.",
+                    download_target_url,
+                    exc,
+                )
 
-        # Fallback to yt-dlp if gallery-dl produced no files
+        # Fallback to yt-dlp when gallery-dl yielded no media, hit streaming URLs, or CDN failed
         if not downloaded_files:
             logger.info("Falling back to yt-dlp for %s", download_target_url)
             try:
@@ -465,8 +775,10 @@ async def extract_post(
                     download_target_url,
                     staging_dir,
                     config,
+                    pool,
                 )
                 extractor_used = "yt-dlp"
+                gif_filenames = {f.name for f in downloaded_files if f.suffix.lower() == ".gif"}
                 if yt_info and not main_raw_meta:
                     parsed_main["author_name"] = str(
                         yt_info.get("uploader") or parsed_main["author_name"]
@@ -483,18 +795,12 @@ async def extract_post(
                         replies=_safe_int(yt_info.get("comment_count")),
                         views=_safe_int(yt_info.get("view_count")),
                     )
-            except ExtractionError as yt_err:
+            except (NoValidCookiesError, CookieForbiddenPostError, CookieOperationError, ExtractionError) as yt_err:
                 detail = f"gallery-dl: {gallery_err}; yt-dlp: {yt_err}" if gallery_err else str(yt_err)
-                raise ExtractionError(f"No media could be extracted from {canonical_url} ({detail})")
+                raise ExtractionError(f"No media could be extracted from {canonical_url} ({detail})") from yt_err
 
         if not downloaded_files:
             raise ExtractionError(f"Post {canonical_url} contains no downloadable media.")
-
-        gif_filenames = (
-            _detect_gif_filenames(downloaded_files, active_media_items)
-            if extractor_used == "gallery-dl"
-            else {f.name for f in downloaded_files if f.suffix.lower() == ".gif"}
-        )
 
         # Move finalized files from _staging into target_dir
         final_files: list[Path] = []

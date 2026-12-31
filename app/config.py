@@ -63,8 +63,12 @@ class Config:
     base_dir: Path
     data_dir: Path
     temp_dir: Path
-    cookies_file: Path
+    cookies_dir: Path
+    legacy_cookies_file: Path
     web_dir: Path
+
+    cookie_cooldown_sec: int
+    allow_anonymous_fallback: bool
 
     min_free_space_gb: float
     min_free_ram_mb: int
@@ -114,7 +118,13 @@ def load_config(env_path: Path | str | None = None, require_token: bool = True) 
     raw_temp_dir = Path(os.getenv("TEMP_DIR", "/tmp/xbot_compress").strip() or "/tmp/xbot_compress")
     temp_dir = raw_temp_dir if raw_temp_dir.is_absolute() else (base_dir / raw_temp_dir).resolve()
 
-    cookies_file = (base_dir / "config" / "cookies.txt").resolve()
+    raw_cookies_dir = Path(os.getenv("COOKIES_DIR", "./config/cookies").strip() or "./config/cookies")
+    cookies_dir = raw_cookies_dir if raw_cookies_dir.is_absolute() else (base_dir / raw_cookies_dir).resolve()
+    legacy_cookies_file = (base_dir / "config" / "cookies.txt").resolve()
+
+    cookie_cooldown_sec = _parse_int(os.getenv("COOKIE_COOLDOWN_SEC"), 900, minimum=1)
+    allow_anonymous_fallback = _parse_bool(os.getenv("ALLOW_ANONYMOUS_FALLBACK"), False)
+
     web_dir = (base_dir / "web").resolve()
 
     default_view_mode = os.getenv("DEFAULT_VIEW_MODE", "carousel").strip().lower()
@@ -150,8 +160,11 @@ def load_config(env_path: Path | str | None = None, require_token: bool = True) 
         base_dir=base_dir,
         data_dir=data_dir,
         temp_dir=temp_dir,
-        cookies_file=cookies_file,
+        cookies_dir=cookies_dir,
+        legacy_cookies_file=legacy_cookies_file,
         web_dir=web_dir,
+        cookie_cooldown_sec=cookie_cooldown_sec,
+        allow_anonymous_fallback=allow_anonymous_fallback,
         min_free_space_gb=_parse_float(os.getenv("MIN_FREE_SPACE_GB"), 5.0, minimum=0.0),
         min_free_ram_mb=_parse_int(os.getenv("MIN_FREE_RAM_MB"), 512, minimum=0),
         max_concurrent_jobs=_parse_int(os.getenv("MAX_CONCURRENT_JOBS"), 2, minimum=1),

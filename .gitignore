@@ -1,6 +1,8 @@
 # Секреты и конфигурация конкретного сервера
 .env
 config/cookies.txt
+config/cookies/*.txt
+!config/cookies/.gitkeep
 
 # Виртуальное окружение Python и кэш
 .venv/

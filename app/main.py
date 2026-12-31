@@ -9,6 +9,7 @@ import uvicorn
 
 from app.bot import XMediaBot
 from app.config import Config, load_config
+from app.cookies import CookiePool
 from app.storage import StorageManager
 from app.web import create_web_app
 
@@ -24,7 +25,11 @@ def _setup_logging() -> None:
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 
-def _create_discord_bot(config: Config, storage: StorageManager) -> XMediaBot:
+def _create_discord_bot(
+    config: Config,
+    storage: StorageManager,
+    cookie_pool: CookiePool,
+) -> XMediaBot:
     connector = None
     http_proxy: str | None = None
 
@@ -40,7 +45,13 @@ def _create_discord_bot(config: Config, storage: StorageManager) -> XMediaBot:
             http_proxy = config.proxy_url
             logging.getLogger(__name__).info("Discord client using HTTP proxy: %s", config.proxy_url)
 
-    return XMediaBot(config=config, storage=storage, connector=connector, proxy=http_proxy)
+    return XMediaBot(
+        config=config,
+        storage=storage,
+        cookie_pool=cookie_pool,
+        connector=connector,
+        proxy=http_proxy,
+    )
 
 
 async def _run_services() -> None:
@@ -58,6 +69,14 @@ async def _run_services() -> None:
     )
     storage.audit_and_rebuild_index()
 
+    cookie_pool = CookiePool(
+        cookies_dir=config.cookies_dir,
+        cooldown_sec=config.cookie_cooldown_sec,
+        allow_anonymous_fallback=config.allow_anonymous_fallback,
+        legacy_cookies_file=config.legacy_cookies_file,
+    )
+    cookie_pool.initialize()
+
     web_app = create_web_app(config=config, storage=storage)
     uvicorn_config = uvicorn.Config(
         app=web_app,
@@ -68,7 +87,7 @@ async def _run_services() -> None:
     )
     web_server = uvicorn.Server(uvicorn_config)
 
-    bot = _create_discord_bot(config, storage)
+    bot = _create_discord_bot(config, storage, cookie_pool)
 
     async def _run_bot() -> None:
         try:

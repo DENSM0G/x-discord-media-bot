@@ -12,6 +12,7 @@ from typing import Any
 import discord
 
 from app.config import Config
+from app.cookies import CookiePool
 from app.extractor import ExtractionError, ExtractedPost, analyze_user_message, extract_post
 from app.media_processor import (
     PreparedAttachment,
@@ -214,6 +215,7 @@ class XMediaBot(discord.Client):
         self,
         config: Config,
         storage: StorageManager,
+        cookie_pool: CookiePool,
         *,
         connector: Any | None = None,
         proxy: str | None = None,
@@ -232,6 +234,7 @@ class XMediaBot(discord.Client):
         super().__init__(**client_kwargs)
         self.config = config
         self.storage = storage
+        self.cookie_pool = cookie_pool
 
         self._global_semaphore = asyncio.Semaphore(config.max_concurrent_jobs)
         self._channel_locks: dict[int, asyncio.Lock] = {}
@@ -590,7 +593,7 @@ class XMediaBot(discord.Client):
             folder_path = self.storage.allocate_post_folder()
             temp_job_dir = self.config.temp_dir / folder_path.name
 
-            extracted = await extract_post(url, folder_path, self.config)
+            extracted = await extract_post(url, folder_path, self.config, self.cookie_pool)
             files_meta = await process_downloaded_media(
                 folder_path=folder_path,
                 raw_files=extracted.files,

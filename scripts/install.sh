@@ -30,7 +30,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 echo "[4/6] Preparing directories and .env configuration..."
-mkdir -p data config
+mkdir -p data config/cookies
 if [ ! -f .env ]; then
     cp .env.example .env
     echo "Created .env from .env.example. Make sure to set DISCORD_TOKEN and PUBLIC_BASE_URL!"
@@ -68,5 +68,5 @@ $SUDO systemctl enable "$SERVICE_NAME"
 
 echo "Installation complete."
 echo "1) Edit configuration: nano ${PROJECT_DIR}/.env"
-echo "2) Put X cookies into: ${PROJECT_DIR}/config/cookies.txt"
+echo "2) Put one or more X cookie files (*.txt) into: ${PROJECT_DIR}/config/cookies/ (e.g. 1.txt, 2.txt)"
 echo "3) Start the service:  systemctl start ${SERVICE_NAME}"
