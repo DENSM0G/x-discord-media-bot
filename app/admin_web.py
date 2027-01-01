@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ADMIN_VERSION = "1.4.0-dev"
+ADMIN_VERSION = "1.2.0"
 _MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (

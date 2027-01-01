@@ -131,7 +131,7 @@
   async function loadDictionaries() {
     const loads = ["ru", "en"].map(async (lang) => {
       try {
-        const resp = await fetch(`/static/i18n/${lang}.json?v=1.4.0`, { cache: "no-store" });
+        const resp = await fetch(`/static/i18n/${lang}.json?v=1.2.0`, { cache: "no-store" });
         if (resp.ok) dicts[lang] = await resp.json();
       } catch (_) {}
     });
