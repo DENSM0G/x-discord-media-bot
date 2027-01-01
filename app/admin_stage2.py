@@ -69,7 +69,7 @@ async def verify_discord_token(
             timeout=client_timeout,
             headers={
                 "Authorization": f"Bot {token}",
-                "User-Agent": "x-discord-media-bot-admin (https://github.com/DENSM0G/x-discord-media-bot, 1.2)",
+                "User-Agent": "x-discord-media-bot-admin (https://github.com/DENSM0G/x-discord-media-bot, 1.2.0)",
                 "Accept": "application/json",
             },
         ) as session:
